@@ -243,7 +243,10 @@ export class CardDetailModal extends Modal {
     this.containerEl.addClass("vb-modal-container");
     this.modalEl.addClass("vb-modal");
     // The header has its own close button; drop Obsidian's built-in one so only one X shows.
-    this.containerEl.querySelectorAll(".modal-close-button").forEach((el) => el.remove());
+    // Obsidian 1.15+ renders it as .modal-header-button; older versions use .modal-close-button.
+    this.modalEl
+      .querySelectorAll(".modal-header-button, .modal-close-button")
+      .forEach((el) => el.remove());
     this.contentEl.empty();
     this.contentEl.addClass("vb-dialog");
 
