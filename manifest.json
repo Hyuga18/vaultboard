@@ -1,7 +1,7 @@
 {
   "id": "vaultboard",
   "name": "VaultBoard",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "minAppVersion": "1.5.0",
   "description": "Plain-Markdown Kanban boards with split card detail modals, checklists, results, and dated feedback threads.",
   "author": "Meinard Job G. Ga",

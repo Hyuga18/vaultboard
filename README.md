@@ -1,4 +1,4 @@
-# VaultBoard (`v0.2.0`)
+# VaultBoard (`v0.2.1`)
 
 Plain-Markdown Obsidian Kanban plugin with bold ticket ID pills, collapsible columns, soft WIP limits, wide 2-column card detail modals, editable checklists, tag chip autocomplete, screenshot pasting (`Ctrl/⌘+V`), and dated comment threads with native `![[image.png]]` embed rendering.
 
