@@ -1,0 +1,20 @@
+{
+  "name": "vaultboard",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Plain-Markdown Obsidian Kanban plugin with card detail modals and dated comment threads",
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "node esbuild.config.mjs production",
+    "build:vault": "node esbuild.config.mjs production && node scripts/install-vault.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "obsidian": "^1.8.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "id": "vaultboard",
+  "name": "VaultBoard",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "Plain-Markdown Kanban boards with Ticketo-style card detail modals, checklists, results, and dated feedback threads.",
+  "author": "Meinard Job G. Ga",
+  "isDesktopOnly": false
+}
