@@ -209,6 +209,72 @@ export function setFrontmatterField(
   }
 }
 
+const SAFE_FRONTMATTER_KEY_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
+const KNOWN_SCALAR_META_KEYS = new Set<Exclude<keyof CardNoteMeta, "tags">>([
+  "type",
+  "ticket",
+  "project",
+  "status",
+  "version",
+  "review",
+  "branch",
+  "pr",
+  "created",
+  "updated",
+]);
+
+/** Returns true when a frontmatter key is stored across multiple YAML lines (list / block scalar). */
+export function isMultiLineFrontmatterField(note: ParsedCardNote, key: string): boolean {
+  if (!SAFE_FRONTMATTER_KEY_RE.test(key) || key.toLowerCase() === "tags") return false;
+  const entry = note.frontmatterEntries.find((e) => e.key === key);
+  return Boolean(entry && entry.rawLines.length > 1);
+}
+
+/** Reads a known or custom scalar frontmatter field safely without mutating the note. */
+export function getFrontmatterValue(note: ParsedCardNote, key: string): string {
+  if (!SAFE_FRONTMATTER_KEY_RE.test(key) || key.toLowerCase() === "tags") return "";
+  if (isMultiLineFrontmatterField(note, key)) return "";
+  if (KNOWN_SCALAR_META_KEYS.has(key as Exclude<keyof CardNoteMeta, "tags">)) {
+    return note.meta[key as Exclude<keyof CardNoteMeta, "tags">];
+  }
+  const entry = note.frontmatterEntries.find((e) => e.key === key);
+  if (!entry || entry.rawLines.length !== 1) return "";
+  const m = entry.rawLines[0].match(/^[A-Za-z0-9_-]+\s*:(.*)$/);
+  return m ? unquoteYamlScalar(m[1]) : "";
+}
+
+/** Updates or inserts any valid scalar frontmatter key (used for per-board `metadata-keys`). */
+export function setCustomFrontmatterField(
+  note: ParsedCardNote,
+  key: string,
+  value: string,
+): boolean {
+  if (!SAFE_FRONTMATTER_KEY_RE.test(key) || key.toLowerCase() === "tags") return false;
+  const existing = note.frontmatterEntries.find((e) => e.key === key);
+  if (existing && existing.rawLines.length > 1) {
+    return false;
+  }
+  if (KNOWN_SCALAR_META_KEYS.has(key as Exclude<keyof CardNoteMeta, "tags">)) {
+    setFrontmatterField(note, key as Exclude<keyof CardNoteMeta, "tags">, value);
+    return true;
+  }
+  const cleaned = value
+    .replace(YAML_LINE_BREAKS_RE, " ")
+    .replace(YAML_CONTROL_RE, "")
+    .trim();
+  const prev = getFrontmatterValue(note, key);
+  note.hasFrontmatter = true;
+  const formatted = `${key}: ${formatYamlScalar(cleaned)}`;
+  if (existing) {
+    if (prev !== cleaned) {
+      existing.rawLines = [formatted];
+    }
+  } else {
+    note.frontmatterEntries.push({ key, rawLines: [formatted] });
+  }
+  return true;
+}
+
 export function setFrontmatterTags(note: ParsedCardNote, tags: string[]): void {
   const clean: string[] = [];
   const seen = new Set<string>();
@@ -355,6 +421,40 @@ export function findSections(note: ParsedCardNote, kind: CardSectionKind): CardN
   return note.sections.filter((s) => s.kind === kind);
 }
 
+/** Strictly finds the Nth (0-based) section matching an exact H2 heading; returns null if missing. */
+export function findSectionByHeading(
+  note: ParsedCardNote,
+  heading: string,
+  occurrence = 0,
+): { section: CardNoteSection; index: number } | null {
+  if (occurrence < 0) return null;
+  let seen = 0;
+  for (let i = 0; i < note.sections.length; i += 1) {
+    if (note.sections[i].heading === heading) {
+      if (seen === occurrence) return { section: note.sections[i], index: i };
+      seen += 1;
+    }
+  }
+  return null;
+}
+
+export function setSectionBodyByHeading(
+  note: ParsedCardNote,
+  heading: string,
+  occurrence: number,
+  newBody: string,
+  today = formatLocalDate(),
+): boolean {
+  const hit = findSectionByHeading(note, heading, occurrence);
+  if (!hit) return false;
+  const trimmed = newBody.replace(/\r\n/g, "\n").trimEnd();
+  const bodyLines = trimmed === "" ? [] : trimmed.split("\n");
+  const trailing = hit.index === note.sections.length - 1 ? [] : [""];
+  hit.section.lines = bodyLines.length > 0 ? ["", ...bodyLines, ...trailing] : trailing;
+  setFrontmatterField(note, "updated", today);
+  return true;
+}
+
 export function setSectionBody(
   note: ParsedCardNote,
   kind: Exclude<CardSectionKind, "other">,
@@ -414,9 +514,22 @@ export function getChecklistItems(note: ParsedCardNote): ChecklistItem[] {
 
       const subLines: string[] = [];
       let j = i + 1;
-      while (j < lines.length && /^\s+\S/.test(lines[j])) {
-        subLines.push(lines[j].replace(/^ {2}|\t/, ""));
-        j += 1;
+      while (j < lines.length) {
+        if (/^\s+\S/.test(lines[j])) {
+          subLines.push(lines[j].replace(/^ {2}|\t/, ""));
+          j += 1;
+        } else if (lines[j].trim() === "") {
+          let k = j;
+          while (k < lines.length && lines[k].trim() === "") k += 1;
+          if (k < lines.length && /^\s+\S/.test(lines[k])) {
+            subLines.push("");
+            j += 1;
+          } else {
+            break;
+          }
+        } else {
+          break;
+        }
       }
 
       items.push({
@@ -474,6 +587,58 @@ export function toggleChecklistItem(
     /^-\s+\[[ xX]\]/,
     nextChecked ? "- [x]" : "- [ ]",
   );
+  setFrontmatterField(note, "updated", today);
+  return true;
+}
+
+export function updateChecklistItem(
+  note: ParsedCardNote,
+  sectionIndex: number,
+  lineIndex: number,
+  newText: string,
+  today = formatLocalDate(),
+): boolean {
+  const clean = newText.replace(/[\r\n]+/g, " ").trim();
+  if (!clean) return false;
+  const section = note.sections[sectionIndex];
+  if (!section || lineIndex < 0 || lineIndex >= section.lines.length) return false;
+  const line = section.lines[lineIndex];
+  const m = line.match(CHECKBOX_RE);
+  if (!m) return false;
+
+  const box = m[1].toLowerCase() === "x" ? "[x]" : "[ ]";
+  section.lines[lineIndex] = `- ${box} ${clean}`;
+  setFrontmatterField(note, "updated", today);
+  return true;
+}
+
+export function deleteChecklistItem(
+  note: ParsedCardNote,
+  sectionIndex: number,
+  lineIndex: number,
+  today = formatLocalDate(),
+): boolean {
+  const section = note.sections[sectionIndex];
+  if (!section || lineIndex < 0 || lineIndex >= section.lines.length) return false;
+  if (!CHECKBOX_RE.test(section.lines[lineIndex])) return false;
+
+  let end = lineIndex + 1;
+  while (end < section.lines.length) {
+    if (/^\s+\S/.test(section.lines[end])) {
+      end += 1;
+    } else if (section.lines[end].trim() === "") {
+      let k = end;
+      while (k < section.lines.length && section.lines[k].trim() === "") k += 1;
+      if (k < section.lines.length && /^\s+\S/.test(section.lines[k])) {
+        end += 1;
+      } else {
+        break;
+      }
+    } else {
+      break;
+    }
+  }
+  section.lines.splice(lineIndex, end - lineIndex);
   setFrontmatterField(note, "updated", today);
   return true;
 }
@@ -753,6 +918,7 @@ export function summarizeCardNote(
     review: parsed.meta.review,
     branch: parsed.meta.branch,
     pr: parsed.meta.pr,
+    moved: getFrontmatterValue(parsed, "moved") || undefined,
     checklistDone: checks.filter((c) => c.checked).length,
     checklistTotal: checks.length,
     commentCount: comments.length,

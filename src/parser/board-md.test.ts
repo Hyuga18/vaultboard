@@ -1,5 +1,14 @@
-import { existsSync, readFileSync } from "node:fs";
+import { accessSync, constants, readFileSync } from "node:fs";
 import { join } from "node:path";
+
+function isReadableFile(filePath: string): boolean {
+  try {
+    accessSync(filePath, constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
 import { describe, expect, it } from "vitest";
 import {
   applyColumnMoveToCard,
@@ -278,6 +287,17 @@ describe("board-md parser & serializer", () => {
     expect(serializeBoardMarkdown(minimal)).toContain("%% kanban:settings");
   });
 
+  it("round-trips list-collapse updates while preserving unrelated kanban:settings keys", () => {
+    const parsed = parseBoardMarkdown(SAMPLE_BOARD);
+    parsed.settings["list-collapse"] = [true, false, false, false, true];
+    parsed.settingsDirty = true;
+    const serialized = serializeBoardMarkdown(parsed);
+    const reparsed = parseBoardMarkdown(serialized);
+    expect(reparsed.settings["list-collapse"]).toEqual([true, false, false, false, true]);
+    expect(reparsed.settings["custom-unknown"]).toBe(42);
+    expect(reparsed.settings["new-note-folder"]).toBe("15 Kanban/Cards/AniUgnay");
+  });
+
   it("adds blank line after heading when moving a card into a previously empty column", () => {
     const parsed = parseBoardMarkdown(SAMPLE_BOARD);
     const card = parsed.columns[2].cards.pop()!;
@@ -294,24 +314,29 @@ describe("board-md parser & serializer", () => {
     expect(parsed.settings["vaultboard-prefix"]).toBe("DM");
   });
 
-  it("round-trips the live AniUgnay and AI Detector Paper boards byte-for-byte (when present)", () => {
-    const liveBoards = [
-      join(VAULT_DIR, "15 Kanban/AniUgnay Board.md"),
-      join(VAULT_DIR, "15 Kanban/AI Detector Paper Board.md"),
-    ];
-    for (const filePath of liveBoards) {
-      if (!existsSync(filePath)) continue;
-      const raw = readFileSync(filePath, "utf8");
-      const parsed = parseBoardMarkdown(raw);
-      expect(parsed.columns.length).toBeGreaterThanOrEqual(6);
-      expect(serializeBoardMarkdown(parsed)).toBe(raw);
-      for (const col of parsed.columns) {
-        for (const card of col.cards) {
-          for (const tag of card.tags) {
-            expect(tag).toMatch(/^#[a-zA-Z]/);
+  const liveBoards = [
+    { label: "AniUgnay Board.md", path: join(VAULT_DIR, "15 Kanban/AniUgnay Board.md") },
+    {
+      label: "AI Detector Paper Board.md",
+      path: join(VAULT_DIR, "15 Kanban/AI Detector Paper Board.md"),
+    },
+  ];
+  for (const { label, path: filePath } of liveBoards) {
+    it.skipIf(!isReadableFile(filePath))(
+      `round-trips live vault board ${label} byte-for-byte`,
+      () => {
+        const raw = readFileSync(filePath, "utf8");
+        const parsed = parseBoardMarkdown(raw);
+        expect(parsed.columns.length).toBeGreaterThanOrEqual(6);
+        expect(serializeBoardMarkdown(parsed)).toBe(raw);
+        for (const col of parsed.columns) {
+          for (const card of col.cards) {
+            for (const tag of card.tags) {
+              expect(tag).toMatch(/^#[a-zA-Z]/);
+            }
           }
         }
-      }
-    }
-  });
+      },
+    );
+  }
 });

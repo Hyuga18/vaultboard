@@ -11,7 +11,7 @@ A local, plain-Markdown Obsidian Kanban plugin (`vaultboard`) that gives Jira/Ti
 - **Plugin name / ID:** `VaultBoard` / `vaultboard`
 - **Source folder:** `/Users/meinardga/Documents/Programing Files/vaultboard`
 - **Obsidian install folder:** `/Users/meinardga/Documents/Obsidian/Meinard/.obsidian/plugins/vaultboard/` (`main.js`, `manifest.json`, `styles.css`)
-- **Build command:** `pnpm build` (bundle with `esbuild`), `pnpm build:vault` (copies built files to the vault plugin folder).
+- **Build command:** `npm run build` (bundle with `esbuild`), `npm run build:vault` (copies built files to the vault plugin folder). Standard package manager: `npm` (`package-lock.json`).
 - **Git:** Managed by Meinard (no `git init`, branches, commits, or pushes by assistants).
 
 ## Confirmed design decisions (Q1–Q10)
@@ -26,7 +26,7 @@ A local, plain-Markdown Obsidian Kanban plugin (`vaultboard`) that gives Jira/Ti
    - Unsaved-changes guard when closing mid-edit.
 3. **Detail modal contents & lazy card notes (Q4):**
    - *Left pane:* Checklist items (`## Acceptance criteria` and `## Pending / follow-ups`, clickable in place), **Description** (rendered Markdown preview + Edit toggle), **Result & Checks** (rendered Markdown preview + Edit toggle), and **Feedback & comments** thread with a bottom composer (`Cmd/Ctrl+Enter` appends `- **YYYY-MM-DD HH:mm · Meinard:** <text>` and supports `![[image.png]]` vault embeds).
-   - *Right rail:* Column / Status dropdown (moves card between columns live), Tags (`#code`, `#security`, ...), Track (`[v1]`, `[v2]`, `[app]`), Frontmatter fields (`version`, `review`, `branch`, `pr`), Created / Updated dates, and **Open full note**.
+   - *Right rail:* Column / Status dropdown (moves card between columns live), Tags (`#code`, `#security`, ...), Track (`[v1]`, `[v2]`, `[app]`), Frontmatter fields (`version`, `review`, `branch`, `pr`), and Created / Updated dates. (**Open full note** header button removed on 2026-12-06 per Meinard's preference.)
    - *Lazy note creation:* untouched backlog cards remain single lines in the board `.md`. A card note (`15 Kanban/Cards/<Project>/<ID>.md`, matching `Templates/Kanban Card.md`) is created automatically only on the first detail save or posted comment, and the card's bold ID upgrades from `**AU-106**` to `**[[15 Kanban/Cards/AniUgnay/AU-106|AU-106]]**`.
 4. **Bold ticket IDs & auto-numbering (Q5):**
    - Per-board prefix setting (`AU`, `AD`, ...), auto-inferred from existing cards when absent.
@@ -44,29 +44,37 @@ A local, plain-Markdown Obsidian Kanban plugin (`vaultboard`) that gives Jira/Ti
    - `isDesktopOnly: false`. Desktop gets full drag-and-drop (cards within and across columns; clicks on card key/title stop drag propagation to open the modal cleanly). Touch/mobile uses the modal's column selector instead of fragile touch dragging.
    - *Out of scope for v0.1:* Obsidian community store submission, swimlanes, calendar/timeline views, recurring cards, multi-select bulk actions, Jira/GitHub sync.
 
-## Architecture (planned once prototype is chosen)
+## Architecture (implemented — vanilla TypeScript + Obsidian native DOM)
 
 ```text
 vaultboard/
 ├── manifest.json
 ├── package.json
+├── package-lock.json
 ├── tsconfig.json
 ├── esbuild.config.mjs
-├── scripts/install-vault.mjs   # copies main.js, manifest.json, styles.css to vault
+├── vitest.config.ts
+├── README.md
+├── scripts/install-vault.mjs       # copies main.js, manifest.json, styles.css to vault
 ├── docs/spec.md
-├── prototypes/                 # throwaway A/B HTML mockups (removed or kept out of bundle)
 └── src/
-    ├── main.ts                 # plugin registration, FileView, commands, ribbon
-    ├── types.ts                # Board, Column, Card, CardNote, BoardSettings
+    ├── main.ts                     # plugin registration, view toggle, commands, ribbon, bounce guard
+    ├── settings.ts                 # plugin settings & VaultBoardSettingTab
+    ├── types.ts                    # Board, Column, Card, CardNote, BoardSettings types
     ├── parser/
-    │   ├── board-md.ts         # lossless Markdown <-> Board serializer + unit tests
-    │   └── card-note.ts        # frontmatter + section parser/writer + comment appender + tests
+    │   ├── board-md.ts             # lossless Markdown <-> Board serializer + CommonMark fence helper
+    │   ├── board-md.test.ts
+    │   ├── card-note.ts            # frontmatter + section parser/writer + comment helpers
+    │   └── card-note.test.ts
     ├── state/
-    │   └── numbering.ts        # next ticket ID scanner + filter logic + unit tests
+    │   ├── numbering.ts            # next ticket ID scanner, filters, relocation, approval matcher
+    │   └── numbering.test.ts
+    ├── test/
+    │   └── obsidian-mock.ts        # lightweight Obsidian shim for Vitest
     ├── ui/
-    │   ├── BoardView.tsx       # toolbar, horizontal column grid, drag-and-drop
-    │   ├── Column.tsx          # status header, WIP badge, inline + add card
-    │   ├── Card.tsx            # 3-row flat card (normal + compact)
-    │   └── CardModal.tsx       # 2-column split dialog + mobile bottom sheet + comment composer
-    └── styles.css              # scoped .vb-* classes wired to Obsidian CSS vars
+    │   ├── board-view.ts           # TextFileView: toolbar, horizontal columns, quick-add, DnD
+    │   ├── card-modal.ts           # Modal: 2-column split dialog, mobile sheet, vault.process writes
+    │   ├── note-io.ts              # safe vault folder/note resolution & MarkdownRenderer wrapper
+    │   └── note-io.test.ts
+    └── styles.css                  # scoped .vb-* classes wired to Obsidian CSS vars
 ```

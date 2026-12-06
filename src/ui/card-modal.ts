@@ -10,36 +10,54 @@ import {
 import {
   addChecklistItem,
   appendComment,
+  deleteChecklistItem,
   deleteComment,
   findMatchingChecklistItem,
   findMatchingComment,
   findSection,
+  findSectionByHeading,
   findSections,
   getChecklistItems,
   getComments,
+  getFrontmatterValue,
   getSectionBodyText,
+  isMultiLineFrontmatterField,
   parseCardNote,
   serializeCardNote,
+  setCustomFrontmatterField,
   setFrontmatterField,
   setFrontmatterTags,
   setSectionBody,
+  setSectionBodyByHeading,
   summarizeCardNote,
   toggleChecklistItem,
+  updateChecklistItem,
   updateComment,
   updateNoteHeadingTitle,
 } from "../parser/card-note";
-import { slugifyColumnStatus, type CardLocator } from "../state/numbering";
+import {
+  collectTags,
+  resolveDevFields,
+  resolvePrUrl,
+  resolveTagPaletteKey,
+  slugifyColumnStatus,
+  type CardLocator,
+  type DevFieldSpec,
+} from "../state/numbering";
 import type {
   BoardCard,
   BoardColumn,
   CardComment,
   CardSummary,
   ChecklistItem,
+  ColumnCategory,
   ParsedBoard,
   ParsedCardNote,
   VaultBoardPluginSettings,
 } from "../types";
 import {
+  appendInlineCardText,
+  attachImagePasteHandler,
   getOrCreateCardNote,
   plannedNotePathForCard,
   renderMarkdownInto,
@@ -47,7 +65,22 @@ import {
 } from "./note-io";
 
 type ModalTab = "all" | "overview" | "result" | "comments";
-type EditableSection = "description" | "result" | "checks";
+type EditableSectionKind = "description" | "result" | "checks";
+
+type SectionTarget =
+  | {
+      mode: "kind";
+      key: string;
+      kind: EditableSectionKind;
+      heading: string;
+      defaultHeading: string;
+    }
+  | {
+      mode: "heading";
+      key: string;
+      heading: string;
+      occurrence: number;
+    };
 
 export interface LiveCardContext {
   board: ParsedBoard;
@@ -65,9 +98,12 @@ export interface CardModalOptions {
   mutateBoard: (
     locator: CardLocator,
     mutator: (ctx: LiveCardContext) => boolean | void,
+    undoLabel?: string,
   ) => Promise<LiveCardContext | null>;
+  onCardMovedColumn?: (card: BoardCard, targetCategory: ColumnCategory) => void;
   onSummaryUpdated: (summary: CardSummary) => void;
   onCardRemoved: (locator: CardLocator) => Promise<boolean>;
+  onAfterClose?: (lastUid?: string) => void;
 }
 
 interface CommentIdentity {
@@ -77,14 +113,35 @@ interface CommentIdentity {
   startLine: number;
 }
 
+interface ChecklistIdentity {
+  sectionHeading: string;
+  lineIndex: number;
+  text: string;
+  checked: boolean;
+}
+
 let modalSeq = 0;
 
-function sameCommentId(a: CommentIdentity, b: Pick<CardComment, "timestamp" | "author" | "body" | "startLine">): boolean {
+function sameCommentId(
+  a: CommentIdentity,
+  b: Pick<CardComment, "timestamp" | "author" | "body" | "startLine">,
+): boolean {
   return (
     a.timestamp === b.timestamp &&
     a.author === b.author &&
     a.body === b.body &&
     a.startLine === b.startLine
+  );
+}
+
+function sameChecklistId(
+  a: ChecklistIdentity,
+  b: Pick<ChecklistItem, "sectionHeading" | "lineIndex" | "text">,
+): boolean {
+  return (
+    a.sectionHeading === b.sectionHeading &&
+    a.lineIndex === b.lineIndex &&
+    a.text === b.text
   );
 }
 
@@ -106,21 +163,33 @@ export class CardDetailModal extends Modal {
   private note: ParsedCardNote | null = null;
   private activeTab: ModalTab = "all";
 
-  private editingSection: EditableSection | null = null;
+  private editingTitle = false;
+  private titleExpanded = false;
+  private titleDraft = "";
+
+  private editingSection: SectionTarget | null = null;
   private editingDraft = "";
   private editingOriginal = "";
   private confirmOverwriteSection = false;
+
+  private editingChecklist: ChecklistIdentity | null = null;
+  private editingChecklistDraft = "";
+  private pendingDeleteChecklist: ChecklistIdentity | null = null;
 
   private editingComment: CommentIdentity | null = null;
   private editingCommentDraft = "";
   private pendingDeleteComment: CommentIdentity | null = null;
   private confirmRemoveCard = false;
 
+  /** Tracks user's explicit expand/collapse state for the Development rail group. */
+  private devGroupOpen: boolean | null = null;
+
   private closed = false;
   private forceClosing = false;
   private writeQueue: Promise<void> = Promise.resolve();
   private ensureNotePromise: Promise<TFile> | null = null;
   private postingComment = false;
+  private copyTimers: number[] = [];
 
   private lifecycleComponent = new Component();
   private bodyRenderComponent: Component | null = null;
@@ -128,13 +197,19 @@ export class CardDetailModal extends Modal {
   private discardBarEl: HTMLElement | null = null;
   private crumbEl: HTMLElement | null = null;
   private idPillEl: HTMLElement | null = null;
+  private copyIdBtn: HTMLButtonElement | null = null;
+  private titleHostEl: HTMLElement | null = null;
   private titleTa: HTMLTextAreaElement | null = null;
   private tabsEl: HTMLElement | null = null;
   private scrollEl: HTMLElement | null = null;
   private composerTa: HTMLTextAreaElement | null = null;
   private composerBtn: HTMLButtonElement | null = null;
   private railEl: HTMLElement | null = null;
-  private railInputs = new Map<string, { el: HTMLInputElement; committed: string; saving: boolean }>();
+  private tagDraftInput: HTMLInputElement | null = null;
+  private railInputs = new Map<
+    string,
+    { el: HTMLInputElement; committed: string; saving: boolean }
+  >();
 
   constructor(opts: CardModalOptions) {
     super(opts.app);
@@ -196,14 +271,18 @@ export class CardDetailModal extends Modal {
 
     this.buildShell(ctx.card);
     this.renderHeaderMeta();
+    this.renderTitleArea();
     this.renderTabs();
     this.renderScrollBody();
     this.renderRail();
 
-    requestAnimationFrame(() => {
-      if (!this.closed) this.autoGrowTitle();
+    this.lifecycleComponent.registerDomEvent(this.contentEl.win, "resize", () => {
+      if (this.editingTitle) {
+        this.autoGrowTitle();
+      } else {
+        this.updateTitleClampButton();
+      }
     });
-    this.lifecycleComponent.registerDomEvent(window, "resize", () => this.autoGrowTitle());
   }
 
   close(): void {
@@ -216,15 +295,30 @@ export class CardDetailModal extends Modal {
 
   onClose(): void {
     this.closed = true;
+    for (const t of this.copyTimers) window.clearTimeout(t);
+    this.copyTimers = [];
     this.bodyRenderComponent?.unload();
     this.bodyRenderComponent = null;
     this.lifecycleComponent.unload();
     this.railInputs.clear();
+    this.tagDraftInput = null;
     this.contentEl.empty();
+    this.opts.onAfterClose?.(this.locator.uid);
   }
 
   private hasUnsavedDraft(): boolean {
+    if (this.editingTitle) {
+      const ctx = this.liveContext();
+      const normalized = this.titleDraft.replace(/[\r\n]+/g, " ").trim();
+      if (ctx && normalized !== ctx.card.title) return true;
+    }
     if (this.editingSection !== null && this.editingDraft !== this.editingOriginal) {
+      return true;
+    }
+    if (
+      this.editingChecklist !== null &&
+      this.editingChecklistDraft.trim() !== this.editingChecklist.text.trim()
+    ) {
       return true;
     }
     if (
@@ -236,10 +330,8 @@ export class CardDetailModal extends Modal {
     if (this.composerTa && this.composerTa.value.trim().length > 0) {
       return true;
     }
-    const ctx = this.liveContext();
-    if (ctx && this.titleTa) {
-      const normalized = this.titleTa.value.replace(/[\r\n]+/g, " ").trim();
-      if (normalized !== ctx.card.title) return true;
+    if (this.tagDraftInput && this.tagDraftInput.value.trim().length > 0) {
+      return true;
     }
     for (const entry of this.railInputs.values()) {
       if (!entry.saving && entry.el.value.trim() !== entry.committed.trim()) return true;
@@ -265,22 +357,26 @@ export class CardDetailModal extends Modal {
       cls: `vb-id-pill${initialCard.done ? " is-done" : ""}`,
       text: initialCard.ticketId ?? "Note",
     });
-    this.crumbEl = headLeft.createSpan({ cls: "vb-d-crumb" });
 
-    const headRight = head.createDiv({ cls: "vb-d-head-right" });
     if (initialCard.ticketId) {
-      const openBtn = headRight.createEl("button", {
-        cls: "vb-btn",
+      this.copyIdBtn = headLeft.createEl("button", {
+        cls: "vb-icon-tiny vb-copy-id-btn",
         type: "button",
+        attr: {
+          "aria-label": `Copy ticket ID ${initialCard.ticketId}`,
+          title: `Copy ${initialCard.ticketId}`,
+        },
       });
-      const openIcon = openBtn.createSpan({ cls: "vb-icon" });
-      setIcon(openIcon, "external-link");
-      openBtn.createSpan({ text: "Open full note" });
-      openBtn.addEventListener("click", () => {
-        void this.handleOpenFullNote();
+      setIcon(this.copyIdBtn, "copy");
+      this.copyIdBtn.addEventListener("click", () => {
+        const id = this.liveContext()?.card.ticketId ?? this.locator.ticketId;
+        if (id && this.copyIdBtn) void this.copyWithFeedback(id, this.copyIdBtn, `Copied ${id}`);
       });
     }
 
+    this.crumbEl = headLeft.createSpan({ cls: "vb-d-crumb" });
+
+    const headRight = head.createDiv({ cls: "vb-d-head-right" });
     const closeBtn = headRight.createEl("button", {
       cls: "vb-btn vb-btn-ghost vb-icon-btn",
       type: "button",
@@ -319,25 +415,7 @@ export class CardDetailModal extends Modal {
     const left = body.createDiv({ cls: "vb-d-left" });
 
     const leftTop = left.createDiv({ cls: "vb-d-left-top" });
-    this.titleTa = leftTop.createEl("textarea", {
-      cls: "vb-d-title",
-      attr: {
-        rows: "1",
-        "aria-label": "Card title",
-        placeholder: "Untitled card...",
-      },
-    });
-    this.titleTa.value = initialCard.title;
-    this.titleTa.addEventListener("input", () => this.autoGrowTitle());
-    this.titleTa.addEventListener("keydown", (evt) => {
-      if (evt.key === "Enter" && !evt.shiftKey) {
-        evt.preventDefault();
-        this.titleTa?.blur();
-      }
-    });
-    this.titleTa.addEventListener("blur", () => {
-      void this.commitTitleChange();
-    });
+    this.titleHostEl = leftTop.createDiv({ cls: "vb-d-title-wrap" });
 
     this.tabsEl = leftTop.createDiv({
       cls: "vb-tabs",
@@ -355,7 +433,7 @@ export class CardDetailModal extends Modal {
         attr: {
           rows: "2",
           "aria-label": "Add feedback or comment",
-          placeholder: "Add comment or feedback (supports ![[image.png]] · Ctrl/⌘+Enter to post)",
+          placeholder: "Add comment or paste a screenshot (Ctrl/⌘+Enter to post)",
         },
       });
       this.composerTa.addEventListener("input", () => {
@@ -369,6 +447,16 @@ export class CardDetailModal extends Modal {
           void this.handlePostComment();
         }
       });
+      attachImagePasteHandler(
+        this.app,
+        this.composerTa,
+        () => this.attachmentSourcePath(),
+        () => {
+          if (this.discardBarEl && !this.discardBarEl.hidden && !this.hasUnsavedDraft()) {
+            this.hideDiscardBar();
+          }
+        },
+      );
 
       this.composerBtn = composer.createEl("button", {
         cls: "vb-btn vb-btn-primary",
@@ -385,27 +473,148 @@ export class CardDetailModal extends Modal {
     this.railEl = body.createDiv({ cls: "vb-d-rail" });
   }
 
+  private async copyWithFeedback(
+    value: string,
+    buttonEl: HTMLButtonElement,
+    noticeText: string,
+  ): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(value);
+      if (this.closed) return;
+      new Notice(noticeText);
+      if (!buttonEl.isConnected) return;
+      buttonEl.empty();
+      setIcon(buttonEl, "check");
+      buttonEl.addClass("is-copied");
+      const timer = window.setTimeout(() => {
+        this.copyTimers = this.copyTimers.filter((id) => id !== timer);
+        if (this.closed || !buttonEl.isConnected) return;
+        buttonEl.empty();
+        setIcon(buttonEl, "copy");
+        buttonEl.removeClass("is-copied");
+      }, 1400);
+      this.copyTimers.push(timer);
+    } catch {
+      new Notice("Could not copy to clipboard.");
+    }
+  }
+
+  /** Renders the 16px title: formatted inline code + 2-line clamp at rest, raw textarea when editing. */
+  private renderTitleArea(): void {
+    const host = this.titleHostEl;
+    if (!host || this.closed) return;
+    host.empty();
+    this.titleTa = null;
+
+    const card = this.liveContext()?.card;
+    const titleText = card?.title ?? "";
+
+    if (!this.editingTitle) {
+      const btn = host.createEl("button", {
+        cls: `vb-d-title-view${this.titleExpanded ? " is-expanded" : ""}`,
+        type: "button",
+        attr: { "aria-label": "Edit card title", title: "Click to edit title" },
+      });
+      const span = btn.createSpan({ cls: "vb-d-title-text" });
+      if (titleText) {
+        appendInlineCardText(span, titleText);
+      } else {
+        span.addClass("vb-untitled");
+        span.textContent = "Untitled card — click to add title";
+      }
+      btn.addEventListener("click", () => {
+        this.editingTitle = true;
+        this.titleDraft = titleText;
+        this.renderTitleArea();
+      });
+
+      const toggleBtn = host.createEl("button", {
+        cls: "vb-title-toggle",
+        type: "button",
+        text: this.titleExpanded ? "Show less" : "Show more",
+      });
+      toggleBtn.hidden = !this.titleExpanded;
+      toggleBtn.addEventListener("click", () => {
+        this.titleExpanded = !this.titleExpanded;
+        this.renderTitleArea();
+      });
+
+      requestAnimationFrame(() => this.updateTitleClampButton());
+      return;
+    }
+
+    this.titleTa = host.createEl("textarea", {
+      cls: "vb-d-title",
+      attr: {
+        rows: "1",
+        "aria-label": "Card title",
+        placeholder: "Card title...",
+      },
+    });
+    this.titleTa.value = this.titleDraft;
+    this.titleTa.addEventListener("input", () => {
+      this.titleDraft = this.titleTa?.value ?? "";
+      this.autoGrowTitle();
+    });
+    this.titleTa.addEventListener("keydown", (evt) => {
+      if (evt.key === "Enter" && !evt.shiftKey) {
+        evt.preventDefault();
+        this.titleTa?.blur();
+      } else if (evt.key === "Escape") {
+        evt.preventDefault();
+        evt.stopPropagation();
+        this.editingTitle = false;
+        this.titleDraft = "";
+        this.hideDiscardBar();
+        this.renderTitleArea();
+      }
+    });
+    this.titleTa.addEventListener("blur", () => {
+      void this.commitTitleChange();
+    });
+    requestAnimationFrame(() => {
+      if (!this.titleTa || this.closed) return;
+      this.autoGrowTitle();
+      this.titleTa.focus();
+      const end = this.titleTa.value.length;
+      this.titleTa.setSelectionRange(end, end);
+    });
+  }
+
+  private updateTitleClampButton(): void {
+    const host = this.titleHostEl;
+    if (!host || this.editingTitle || this.closed) return;
+    const textEl = host.querySelector<HTMLElement>(".vb-d-title-text");
+    const toggleBtn = host.querySelector<HTMLButtonElement>(".vb-title-toggle");
+    if (!textEl || !toggleBtn) return;
+    if (this.titleExpanded) {
+      toggleBtn.hidden = false;
+      return;
+    }
+    toggleBtn.hidden = textEl.scrollHeight <= textEl.clientHeight + 1;
+  }
+
   private autoGrowTitle(): void {
     const ta = this.titleTa;
     if (!ta) return;
     ta.style.height = "auto";
-    ta.style.height = `${Math.max(36, ta.scrollHeight)}px`;
+    ta.style.height = `${Math.max(32, ta.scrollHeight)}px`;
   }
 
   private renderHeaderMeta(): void {
     const ctx = this.liveContext();
     const card = ctx?.card;
+    const ticketId = card?.ticketId ?? this.locator.ticketId;
     if (this.idPillEl) {
-      this.idPillEl.textContent = card?.ticketId ?? this.locator.ticketId ?? "Note";
+      this.idPillEl.textContent = ticketId ?? "Note";
       this.idPillEl.toggleClass("is-done", Boolean(card?.done));
     }
+    if (this.copyIdBtn && ticketId) {
+      this.copyIdBtn.setAttribute("aria-label", `Copy ticket ID ${ticketId}`);
+      this.copyIdBtn.setAttribute("title", `Copy ${ticketId}`);
+    }
     if (this.crumbEl) {
-      const statusLabel = !(card?.ticketId ?? this.locator.ticketId)
-        ? "Board rule / note"
-        : this.noteFile
-          ? "Linked note active"
-          : "Note created on first edit";
-      this.crumbEl.textContent = `${this.opts.boardFile.basename} / ${statusLabel}`;
+      this.crumbEl.textContent = this.opts.boardFile.basename;
     }
   }
 
@@ -474,6 +683,20 @@ export class CardDetailModal extends Modal {
     return this.noteFile?.path ?? this.opts.boardFile.path;
   }
 
+  /** Uses planned card note path for pasted attachments even before lazy note creation. */
+  private attachmentSourcePath(): string {
+    if (this.noteFile) return this.noteFile.path;
+    const ctx = this.liveContext();
+    if (!ctx) return this.opts.boardFile.path;
+    const planned = plannedNotePathForCard(
+      ctx.board,
+      this.opts.boardFile,
+      ctx.card,
+      this.opts.getSettings().defaultCardsFolder,
+    );
+    return planned ? `${planned}.md` : this.opts.boardFile.path;
+  }
+
   private resetBodyRenderComponent(): Component {
     this.bodyRenderComponent?.unload();
     const next = new Component();
@@ -482,7 +705,22 @@ export class CardDetailModal extends Modal {
     return next;
   }
 
-  private renderScrollBody(focusConfirmDeleteFor?: CommentIdentity): void {
+  private computeSectionOccurrences(): Map<ParsedCardNote["sections"][number], number> {
+    const map = new Map<ParsedCardNote["sections"][number], number>();
+    if (!this.note) return map;
+    const seen = new Map<string, number>();
+    for (const sec of this.note.sections) {
+      const count = seen.get(sec.heading) ?? 0;
+      map.set(sec, count);
+      seen.set(sec.heading, count + 1);
+    }
+    return map;
+  }
+
+  private renderScrollBody(focusOpts?: {
+    commentDelete?: CommentIdentity;
+    checklistDelete?: ChecklistIdentity;
+  }): void {
     const container = this.scrollEl;
     if (!container || this.closed) return;
     const prevScroll = container.scrollTop;
@@ -495,7 +733,7 @@ export class CardDetailModal extends Modal {
       const block = container.createDiv({ cls: "vb-block" });
       block.createEl("p", {
         cls: "vb-md-empty",
-        text: "This is a plain board row without a ticket ID. Edit the title, column, tags, or inline summary directly.",
+        text: "Plain board row without a ticket ID. Edit the title, column, tags, or inline note directly.",
       });
       if (ctx?.card.title) {
         const preview = block.createDiv({ cls: "vb-md-render" });
@@ -510,99 +748,269 @@ export class CardDetailModal extends Modal {
       return;
     }
 
+    const occurrences = this.computeSectionOccurrences();
     const showOverview = this.activeTab === "all" || this.activeTab === "overview";
     const showResult = this.activeTab === "all" || this.activeTab === "result";
     const showComments = this.activeTab === "all" || this.activeTab === "comments";
 
+    const descSections = this.note ? findSections(this.note, "description") : [];
+    const descTarget: SectionTarget = {
+      mode: "kind",
+      key: "kind:description",
+      kind: "description",
+      heading: descSections[0]?.heading ?? "Description",
+      defaultHeading: "Description",
+    };
+    const descText = getSectionBodyText(descSections[0]);
+    const descActive = Boolean(descText) || this.editingSection?.key === descTarget.key;
+
+    const resultSections = this.note ? findSections(this.note, "result") : [];
+    const resultTarget: SectionTarget = {
+      mode: "kind",
+      key: "kind:result",
+      kind: "result",
+      heading: resultSections[0]?.heading ?? "Result",
+      defaultHeading: "Result",
+    };
+    const resultText = getSectionBodyText(resultSections[0]);
+    const resultActive = Boolean(resultText) || this.editingSection?.key === resultTarget.key;
+
+    const checkSections = this.note ? findSections(this.note, "checks") : [];
+    const checksTarget: SectionTarget = {
+      mode: "kind",
+      key: "kind:checks",
+      kind: "checks",
+      heading: checkSections[0]?.heading ?? "Checks",
+      defaultHeading: "Checks",
+    };
+    const checksText = getSectionBodyText(checkSections[0]);
+    const checksActive = Boolean(checksText) || this.editingSection?.key === checksTarget.key;
+    const mergedResultChecksActive = resultActive || checksActive;
+
+    // Compact row of + add pills for empty sections so Feedback & comments stays above the fold
+    const quickAddDefs: Array<{ label: string; target: SectionTarget }> = [];
+    if (showOverview && !descActive) {
+      quickAddDefs.push({ label: "Description", target: descTarget });
+    }
+    if (showOverview && this.note) {
+      for (const sec of this.note.sections) {
+        if (sec.kind !== "other") continue;
+        const occ = occurrences.get(sec) ?? 0;
+        const key = `heading:${sec.heading}#${occ}`;
+        if (!getSectionBodyText(sec) && this.editingSection?.key !== key) {
+          quickAddDefs.push({
+            label: sec.heading,
+            target: { mode: "heading", key, heading: sec.heading, occurrence: occ },
+          });
+        }
+      }
+    }
+    if (showResult && !mergedResultChecksActive) {
+      quickAddDefs.push({ label: "Result", target: resultTarget });
+      quickAddDefs.push({ label: "Checks", target: checksTarget });
+    }
+    if (quickAddDefs.length > 0) {
+      const pillRow = container.createDiv({ cls: "vb-empty-pills" });
+      for (const item of quickAddDefs) {
+        const pill = pillRow.createEl("button", {
+          cls: "vb-btn vb-empty-pill",
+          type: "button",
+        });
+        const plus = pill.createSpan({ cls: "vb-icon" });
+        setIcon(plus, "plus");
+        pill.createSpan({ text: item.label });
+        pill.addEventListener("click", () => {
+          this.startEditingSection(item.target, "");
+        });
+      }
+    }
+
     if (showOverview) {
-      const descSections = this.note ? findSections(this.note, "description") : [];
-      this.renderEditableBlock(
+      if (descActive) {
+        this.renderEditableSectionBlock(
+          container,
+          bodyComp,
+          descTarget,
+          descText,
+          "Add context, scope, or paste screenshots...",
+        );
+      }
+      this.renderAdditionalEditableSections(
         container,
         bodyComp,
-        "description",
-        descSections[0]?.heading ?? "Description",
-        "No description yet. Click to add context, scope, or links...",
+        descSections.slice(1),
+        occurrences,
       );
-      this.renderExtraReadOnlySections(container, bodyComp, descSections.slice(1));
 
       if (this.note) {
         const customSections = this.note.sections.filter((s) => s.kind === "other");
-        this.renderExtraReadOnlySections(container, bodyComp, customSections, "Custom section");
+        this.renderAdditionalEditableSections(
+          container,
+          bodyComp,
+          customSections,
+          occurrences,
+          "Custom section",
+        );
       }
 
-      this.renderChecklistBlock(container, bodyComp);
+      this.renderChecklistBlock(container, bodyComp, focusOpts?.checklistDelete);
     }
 
     if (showResult) {
-      const resultSections = this.note ? findSections(this.note, "result") : [];
-      this.renderEditableBlock(
-        container,
-        bodyComp,
-        "result",
-        resultSections[0]?.heading ?? "Result",
-        "Record what shipped, chosen seam, files changed, or key numbers...",
-      );
-      this.renderExtraReadOnlySections(
+      if (mergedResultChecksActive) {
+        this.renderMergedResultChecksBlock(container, bodyComp, {
+          resultTarget,
+          resultText,
+          resultActive,
+          checksTarget,
+          checksText,
+          checksActive,
+        });
+      }
+      this.renderAdditionalEditableSections(
         container,
         bodyComp,
         resultSections.slice(1),
+        occurrences,
         "Additional section",
       );
-
-      const checkSections = this.note ? findSections(this.note, "checks") : [];
-      this.renderEditableBlock(
-        container,
-        bodyComp,
-        "checks",
-        checkSections[0]?.heading ?? "Checks",
-        "Record tests, build output, browser checks, or review status...",
-      );
-      this.renderExtraReadOnlySections(
+      this.renderAdditionalEditableSections(
         container,
         bodyComp,
         checkSections.slice(1),
+        occurrences,
         "Additional section",
       );
     }
 
     if (showComments) {
-      this.renderCommentsBlock(container, bodyComp, focusConfirmDeleteFor);
+      this.renderCommentsBlock(container, bodyComp, focusOpts?.commentDelete);
     }
 
     container.scrollTop = prevScroll;
   }
 
-  private renderExtraReadOnlySections(
+  /** Groups `## Result` and `## Checks` visually into one box while keeping separate H2s in Markdown. */
+  private renderMergedResultChecksBlock(
     parent: HTMLElement,
     bodyComp: Component,
-    sections: ParsedCardNote["sections"],
-    hintLabel = "Additional section",
+    cfg: {
+      resultTarget: SectionTarget;
+      resultText: string;
+      resultActive: boolean;
+      checksTarget: SectionTarget;
+      checksText: string;
+      checksActive: boolean;
+    },
   ): void {
-    for (const sec of sections) {
-      const body = getSectionBodyText(sec);
-      if (!body) continue;
-      const block = parent.createDiv({ cls: "vb-block" });
-      const head = block.createDiv({ cls: "vb-block-head" });
-      head.createEl("h3", { cls: "vb-block-title", text: sec.heading });
-      head.createSpan({ cls: "vb-block-hint", text: `${hintLabel} · edit in full note` });
-      const mdEl = block.createDiv({ cls: "vb-md-render" });
-      void renderMarkdownInto(this.app, mdEl, body, this.sourcePath(), bodyComp);
+    const block = parent.createDiv({ cls: "vb-block vb-merged-block" });
+    const head = block.createDiv({ cls: "vb-block-head" });
+    head.createEl("h3", { cls: "vb-block-title", text: "Result & checks" });
+
+    // Inline quick-add button in header when only one half is populated
+    if (!cfg.resultActive || !cfg.checksActive) {
+      const addTarget = !cfg.resultActive ? cfg.resultTarget : cfg.checksTarget;
+      const addLabel = !cfg.resultActive ? "Add result" : "Add checks";
+      const addHalfBtn = head.createEl("button", {
+        cls: "vb-btn vb-btn-ghost vb-btn-xs",
+        type: "button",
+      });
+      const icon = addHalfBtn.createSpan({ cls: "vb-icon" });
+      setIcon(icon, "plus");
+      addHalfBtn.createSpan({ text: addLabel });
+      addHalfBtn.addEventListener("click", () => {
+        this.startEditingSection(addTarget, "");
+      });
+    }
+
+    if (cfg.resultActive) {
+      this.renderSubSection(
+        block,
+        bodyComp,
+        cfg.resultTarget,
+        cfg.resultText,
+        "Record what shipped, files changed, or paste screenshots...",
+      );
+    }
+
+    if (cfg.checksActive) {
+      const sub = this.renderSubSection(
+        block,
+        bodyComp,
+        cfg.checksTarget,
+        cfg.checksText,
+        "Record tests, build output, browser checks, or review status...",
+      );
+      if (cfg.resultActive) sub.addClass("has-divider");
     }
   }
 
-  private renderEditableBlock(
+  private renderSubSection(
     parent: HTMLElement,
     bodyComp: Component,
-    kind: EditableSection,
-    headingLabel: string,
+    target: SectionTarget,
+    currentText: string,
     emptyPlaceholder: string,
+  ): HTMLElement {
+    const sub = parent.createDiv({ cls: "vb-sub-block" });
+    const head = sub.createDiv({ cls: "vb-sub-head" });
+    head.createEl("h4", { cls: "vb-sub-title", text: target.heading });
+    this.renderSectionEditorOrPreview(sub, head, bodyComp, target, currentText, emptyPlaceholder);
+    return sub;
+  }
+
+  private renderAdditionalEditableSections(
+    parent: HTMLElement,
+    bodyComp: Component,
+    sections: ParsedCardNote["sections"],
+    occurrences: Map<ParsedCardNote["sections"][number], number>,
+    badgeLabel = "Additional section",
+  ): void {
+    for (const sec of sections) {
+      const body = getSectionBodyText(sec);
+      const occ = occurrences.get(sec) ?? 0;
+      const key = `heading:${sec.heading}#${occ}`;
+      const isEditingThis = this.editingSection?.key === key;
+      if (!body && !isEditingThis) continue;
+
+      this.renderEditableSectionBlock(
+        parent,
+        bodyComp,
+        { mode: "heading", key, heading: sec.heading, occurrence: occ },
+        body,
+        `Edit ${sec.heading}...`,
+        badgeLabel,
+      );
+    }
+  }
+
+  private renderEditableSectionBlock(
+    parent: HTMLElement,
+    bodyComp: Component,
+    target: SectionTarget,
+    currentText: string,
+    emptyPlaceholder: string,
+    badgeLabel?: string,
   ): void {
     const block = parent.createDiv({ cls: "vb-block" });
     const head = block.createDiv({ cls: "vb-block-head" });
-    head.createEl("h3", { cls: "vb-block-title", text: headingLabel });
+    const titleWrap = head.createDiv({ cls: "vb-block-title-wrap" });
+    titleWrap.createEl("h3", { cls: "vb-block-title", text: target.heading });
+    if (badgeLabel) {
+      titleWrap.createSpan({ cls: "vb-block-hint", text: badgeLabel });
+    }
+    this.renderSectionEditorOrPreview(block, head, bodyComp, target, currentText, emptyPlaceholder);
+  }
 
-    const currentText = this.note ? getSectionBodyText(findSection(this.note, kind)) : "";
-    const isEditing = this.editingSection === kind;
+  private renderSectionEditorOrPreview(
+    container: HTMLElement,
+    head: HTMLElement,
+    bodyComp: Component,
+    target: SectionTarget,
+    currentText: string,
+    emptyPlaceholder: string,
+  ): void {
+    const isEditing = this.editingSection?.key === target.key;
 
     if (!isEditing) {
       const editBtn = head.createEl("button", {
@@ -613,21 +1021,12 @@ export class CardDetailModal extends Modal {
       setIcon(icon, "pencil");
       editBtn.createSpan({ text: currentText ? "Edit" : "Add" });
       editBtn.addEventListener("click", () => {
-        this.startEditingSection(kind, currentText);
+        this.startEditingSection(target, currentText);
       });
 
       if (currentText) {
-        const mdEl = block.createDiv({ cls: "vb-md-render" });
+        const mdEl = container.createDiv({ cls: "vb-md-render" });
         void renderMarkdownInto(this.app, mdEl, currentText, this.sourcePath(), bodyComp);
-      } else {
-        const emptyBtn = block.createEl("button", {
-          cls: "vb-md-empty-btn",
-          type: "button",
-          text: emptyPlaceholder,
-        });
-        emptyBtn.addEventListener("click", () => {
-          this.startEditingSection(kind, "");
-        });
       }
       return;
     }
@@ -656,16 +1055,16 @@ export class CardDetailModal extends Modal {
     });
     saveBtn.addEventListener("click", () => {
       saveBtn.disabled = true;
-      void this.saveEditingSection(kind, headingLabel).finally(() => {
+      void this.saveEditingSection(target).finally(() => {
         saveBtn.disabled = false;
       });
     });
 
-    const ta = block.createEl("textarea", {
+    const ta = container.createEl("textarea", {
       cls: "vb-edit-ta",
       attr: {
         rows: "5",
-        "aria-label": `${headingLabel} Markdown`,
+        "aria-label": `${target.heading} Markdown`,
         placeholder: emptyPlaceholder,
       },
     });
@@ -678,48 +1077,71 @@ export class CardDetailModal extends Modal {
         evt.preventDefault();
         if (!saveBtn.disabled) {
           saveBtn.disabled = true;
-          void this.saveEditingSection(kind, headingLabel).finally(() => {
+          void this.saveEditingSection(target).finally(() => {
             saveBtn.disabled = false;
           });
         }
       }
     });
+    attachImagePasteHandler(this.app, ta, () => this.attachmentSourcePath(), (val) => {
+      this.editingDraft = val;
+    });
     requestAnimationFrame(() => ta.focus());
   }
 
-  private startEditingSection(kind: EditableSection, currentText: string): void {
+  private startEditingSection(target: SectionTarget, currentText: string): void {
     if (this.editingSection !== null && this.editingDraft !== this.editingOriginal) {
       new Notice("Save or cancel your current section edit first.");
       return;
     }
-    this.editingSection = kind;
+    this.editingSection = target;
     this.editingOriginal = currentText;
     this.editingDraft = currentText;
     this.confirmOverwriteSection = false;
     this.renderScrollBody();
   }
 
-  private async saveEditingSection(
-    kind: EditableSection,
-    defaultHeading: string,
-  ): Promise<void> {
+  private async saveEditingSection(target: SectionTarget): Promise<void> {
     const draft = this.editingDraft;
     const expectedOriginal = this.editingOriginal;
     const force = this.confirmOverwriteSection;
     let conflicted = false;
+    let missing = false;
 
     try {
       const saved = await this.runNoteMutation((latestNote) => {
-        const latestBody = getSectionBodyText(findSection(latestNote, kind));
+        conflicted = false;
+        missing = false;
+
+        if (target.mode === "kind") {
+          const latestBody = getSectionBodyText(findSection(latestNote, target.kind));
+          if (!force && latestBody !== expectedOriginal) {
+            conflicted = true;
+            return false;
+          }
+          setSectionBody(latestNote, target.kind, target.heading || target.defaultHeading, draft);
+          return true;
+        }
+
+        const hit = findSectionByHeading(latestNote, target.heading, target.occurrence);
+        if (!hit) {
+          missing = true;
+          return false;
+        }
+        const latestBody = getSectionBodyText(hit.section);
         if (!force && latestBody !== expectedOriginal) {
           conflicted = true;
           return false;
         }
-        const canonical =
-          kind === "description" ? "Description" : kind === "result" ? "Result" : "Checks";
-        setSectionBody(latestNote, kind, defaultHeading || canonical, draft);
-        return true;
+        return setSectionBodyByHeading(latestNote, target.heading, target.occurrence, draft);
       });
+
+      if (missing) {
+        new Notice(
+          `Section "${target.heading}" was removed or renamed externally. Your draft is still open — copy it before clicking Cancel.`,
+        );
+        return;
+      }
 
       if (conflicted) {
         this.confirmOverwriteSection = true;
@@ -744,21 +1166,53 @@ export class CardDetailModal extends Modal {
     }
   }
 
-  private renderChecklistBlock(parent: HTMLElement, bodyComp: Component): void {
+  private renderChecklistBlock(
+    parent: HTMLElement,
+    bodyComp: Component,
+    focusDeleteFor?: ChecklistIdentity,
+  ): void {
+    if (this.note && this.editingChecklist) {
+      const resynced = findMatchingChecklistItem(this.note, this.editingChecklist);
+      if (resynced) {
+        this.editingChecklist = {
+          sectionHeading: resynced.sectionHeading,
+          lineIndex: resynced.lineIndex,
+          text: resynced.text,
+          checked: resynced.checked,
+        };
+      } else {
+        this.editingChecklist = null;
+        this.editingChecklistDraft = "";
+        new Notice("The checklist item you were editing was changed or removed externally.");
+      }
+    }
+    if (this.note && this.pendingDeleteChecklist) {
+      const resynced = findMatchingChecklistItem(this.note, this.pendingDeleteChecklist);
+      this.pendingDeleteChecklist = resynced
+        ? {
+            sectionHeading: resynced.sectionHeading,
+            lineIndex: resynced.lineIndex,
+            text: resynced.text,
+            checked: resynced.checked,
+          }
+        : null;
+    }
+
     const items = this.note ? getChecklistItems(this.note) : [];
     const doneCount = items.filter((i) => i.checked).length;
 
-    const block = parent.createDiv({ cls: "vb-block" });
-    const head = block.createDiv({ cls: "vb-block-head" });
-    head.createEl("h3", { cls: "vb-block-title", text: "Checklist & follow-ups" });
+    const block = parent.createDiv({
+      cls: `vb-block${items.length === 0 ? " vb-checklist-compact" : ""}`,
+    });
+
     if (items.length > 0) {
+      const head = block.createDiv({ cls: "vb-block-head" });
+      head.createEl("h3", { cls: "vb-block-title", text: "Checklist & follow-ups" });
       head.createSpan({
         cls: "vb-block-count",
         text: `${doneCount}/${items.length}`,
       });
-    }
 
-    if (items.length > 0) {
       const pct = Math.round((doneCount / items.length) * 100);
       const bar = block.createDiv({
         cls: "vb-bar",
@@ -775,6 +1229,12 @@ export class CardDetailModal extends Modal {
 
       const list = block.createEl("ul", { cls: "vb-checks" });
       for (const item of items) {
+        const identity: ChecklistIdentity = {
+          sectionHeading: item.sectionHeading,
+          lineIndex: item.lineIndex,
+          text: item.text,
+          checked: item.checked,
+        };
         const li = list.createEl("li", { cls: item.checked ? "is-done" : "" });
         const row = li.createDiv({ cls: "vb-check-row" });
         const cb = row.createEl("input", {
@@ -784,12 +1244,126 @@ export class CardDetailModal extends Modal {
         cb.checked = item.checked;
         cb.addEventListener("change", () => {
           cb.disabled = true;
-          void this.handleToggleChecklist(item).finally(() => {
+          void this.handleToggleChecklist(identity).finally(() => {
             cb.disabled = false;
           });
         });
-        const labelEl = row.createDiv({ cls: "vb-check-text vb-md-inline" });
-        void renderMarkdownInto(this.app, labelEl, item.text, this.sourcePath(), bodyComp);
+
+        const isEditing =
+          this.editingChecklist !== null && sameChecklistId(this.editingChecklist, item);
+
+        if (!isEditing) {
+          const labelEl = row.createDiv({ cls: "vb-check-text vb-md-inline" });
+          void renderMarkdownInto(this.app, labelEl, item.text, this.sourcePath(), bodyComp);
+
+          const actions = row.createDiv({ cls: "vb-check-actions" });
+          const editBtn = actions.createEl("button", {
+            cls: "vb-icon-tiny",
+            type: "button",
+            attr: { "aria-label": "Edit checklist item", title: "Edit item" },
+          });
+          setIcon(editBtn, "pencil");
+          editBtn.addEventListener("click", () => {
+            if (
+              this.editingChecklist !== null &&
+              this.editingChecklistDraft.trim() !== this.editingChecklist.text.trim()
+            ) {
+              new Notice("Save or cancel your current checklist edit first.");
+              return;
+            }
+            this.editingChecklist = identity;
+            this.editingChecklistDraft = item.text;
+            this.pendingDeleteChecklist = null;
+            this.renderScrollBody();
+          });
+
+          const isConfirmDel =
+            this.pendingDeleteChecklist !== null &&
+            sameChecklistId(this.pendingDeleteChecklist, item);
+          const delBtn = actions.createEl("button", {
+            cls: isConfirmDel ? "vb-btn vb-btn-danger vb-btn-xs" : "vb-icon-tiny",
+            type: "button",
+            text: isConfirmDel ? "Delete?" : undefined,
+            attr: {
+              "aria-label": isConfirmDel
+                ? "Confirm delete checklist item"
+                : "Delete checklist item",
+              title: item.subLines.length > 0 ? "Delete item and sub-bullets" : "Delete item",
+            },
+          });
+          if (!isConfirmDel) setIcon(delBtn, "trash-2");
+          delBtn.addEventListener("click", () => {
+            if (this.editingChecklist !== null) {
+              new Notice("Save or cancel your current checklist edit before deleting an item.");
+              return;
+            }
+            if (!isConfirmDel) {
+              this.pendingDeleteChecklist = identity;
+              this.renderScrollBody({ checklistDelete: identity });
+              return;
+            }
+            delBtn.disabled = true;
+            void this.handleDeleteChecklistItem(identity).finally(() => {
+              delBtn.disabled = false;
+            });
+          });
+          if (isConfirmDel && focusDeleteFor && sameChecklistId(focusDeleteFor, item)) {
+            requestAnimationFrame(() => delBtn.focus());
+          }
+        } else {
+          const editWrap = row.createDiv({ cls: "vb-check-edit" });
+          const editInput = editWrap.createEl("input", {
+            type: "text",
+            cls: "vb-check-edit-input",
+            attr: { "aria-label": "Edit checklist item text" },
+          });
+          editInput.value = this.editingChecklistDraft;
+          editInput.addEventListener("input", () => {
+            this.editingChecklistDraft = editInput.value;
+          });
+
+          const saveBtn = editWrap.createEl("button", {
+            cls: "vb-btn vb-btn-primary vb-btn-xs",
+            type: "button",
+            text: "Save",
+          });
+          const cancelBtn = editWrap.createEl("button", {
+            cls: "vb-btn vb-btn-ghost vb-btn-xs",
+            type: "button",
+            text: "Cancel",
+          });
+
+          const cancel = () => {
+            this.editingChecklist = null;
+            this.editingChecklistDraft = "";
+            this.hideDiscardBar();
+            this.renderScrollBody();
+          };
+          const save = () => {
+            if (saveBtn.disabled) return;
+            saveBtn.disabled = true;
+            void this.handleSaveEditedChecklistItem(identity).finally(() => {
+              saveBtn.disabled = false;
+            });
+          };
+
+          cancelBtn.addEventListener("click", cancel);
+          saveBtn.addEventListener("click", save);
+          editInput.addEventListener("keydown", (evt) => {
+            if (evt.key === "Enter") {
+              evt.preventDefault();
+              save();
+            } else if (evt.key === "Escape") {
+              evt.preventDefault();
+              evt.stopPropagation();
+              cancel();
+            }
+          });
+          requestAnimationFrame(() => {
+            editInput.focus();
+            editInput.select();
+          });
+        }
 
         if (item.subLines.length > 0) {
           const subEl = li.createDiv({ cls: "vb-check-sub vb-md-render" });
@@ -800,7 +1374,6 @@ export class CardDetailModal extends Modal {
             this.sourcePath(),
             bodyComp,
           ).then(() => {
-            // Nested sub-checkboxes inside rendered Markdown are read-only previews
             subEl.querySelectorAll<HTMLInputElement>('input[type="checkbox"]').forEach((box) => {
               box.disabled = true;
               box.setAttribute("tabindex", "-1");
@@ -810,11 +1383,16 @@ export class CardDetailModal extends Modal {
       }
     }
 
-    const form = block.createEl("form", { cls: "vb-add-check" });
+    const form = block.createEl("form", {
+      cls: `vb-add-check${items.length === 0 ? " is-flush" : ""}`,
+    });
     const input = form.createEl("input", {
       type: "text",
       attr: {
-        placeholder: "Add follow-up or acceptance item...",
+        placeholder:
+          items.length === 0
+            ? "Add checklist or follow-up item..."
+            : "Add follow-up or acceptance item...",
         "aria-label": "New checklist item",
       },
     });
@@ -841,10 +1419,11 @@ export class CardDetailModal extends Modal {
     });
   }
 
-  private async handleToggleChecklist(target: ChecklistItem): Promise<void> {
+  private async handleToggleChecklist(target: ChecklistIdentity): Promise<void> {
     try {
       let found = true;
       await this.runNoteMutation((latestNote) => {
+        found = true;
         const match = findMatchingChecklistItem(latestNote, target);
         if (!match) {
           found = false;
@@ -864,6 +1443,68 @@ export class CardDetailModal extends Modal {
         `Could not update checklist item: ${err instanceof Error ? err.message : String(err)}`,
       );
       if (!this.closed) this.renderScrollBody();
+    }
+  }
+
+  private async handleSaveEditedChecklistItem(target: ChecklistIdentity): Promise<void> {
+    const nextText = this.editingChecklistDraft.replace(/[\r\n]+/g, " ").trim();
+    if (!nextText) {
+      new Notice("Checklist item cannot be empty.");
+      return;
+    }
+    try {
+      let found = true;
+      await this.runNoteMutation((latestNote) => {
+        found = true;
+        const match = findMatchingChecklistItem(latestNote, target);
+        if (!match) {
+          found = false;
+          return false;
+        }
+        if (match.text === nextText) return false;
+        return updateChecklistItem(latestNote, match.sectionIndex, match.lineIndex, nextText);
+      });
+      if (!found) {
+        new Notice("Checklist item changed externally; reloaded latest note.");
+      }
+      this.editingChecklist = null;
+      this.editingChecklistDraft = "";
+      this.hideDiscardBar();
+      if (!this.closed) {
+        this.renderScrollBody();
+        this.renderRail();
+      }
+    } catch (err) {
+      new Notice(
+        `Could not save checklist item: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private async handleDeleteChecklistItem(target: ChecklistIdentity): Promise<void> {
+    try {
+      let found = true;
+      await this.runNoteMutation((latestNote) => {
+        found = true;
+        const match = findMatchingChecklistItem(latestNote, target);
+        if (!match) {
+          found = false;
+          return false;
+        }
+        return deleteChecklistItem(latestNote, match.sectionIndex, match.lineIndex);
+      });
+      if (!found) {
+        new Notice("Checklist item was already changed or removed externally.");
+      }
+      this.pendingDeleteChecklist = null;
+      if (!this.closed) {
+        this.renderScrollBody();
+        this.renderRail();
+      }
+    } catch (err) {
+      new Notice(
+        `Could not delete checklist item: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
@@ -889,6 +1530,33 @@ export class CardDetailModal extends Modal {
     bodyComp: Component,
     focusConfirmDeleteFor?: CommentIdentity,
   ): void {
+    if (this.note && this.editingComment) {
+      const resynced = findMatchingComment(this.note, this.editingComment);
+      if (resynced) {
+        this.editingComment = {
+          timestamp: resynced.timestamp,
+          author: resynced.author,
+          body: resynced.body,
+          startLine: resynced.startLine,
+        };
+      } else {
+        this.editingComment = null;
+        this.editingCommentDraft = "";
+        new Notice("The comment you were editing was modified or removed externally.");
+      }
+    }
+    if (this.note && this.pendingDeleteComment) {
+      const resynced = findMatchingComment(this.note, this.pendingDeleteComment);
+      this.pendingDeleteComment = resynced
+        ? {
+            timestamp: resynced.timestamp,
+            author: resynced.author,
+            body: resynced.body,
+            startLine: resynced.startLine,
+          }
+        : null;
+    }
+
     const comments = this.note ? getComments(this.note) : [];
     const wrap = parent.createDiv({ cls: "vb-comments-section" });
     const head = wrap.createDiv({ cls: "vb-block-head" });
@@ -898,9 +1566,9 @@ export class CardDetailModal extends Modal {
     });
 
     if (comments.length === 0) {
-      wrap.createDiv({
-        cls: "vb-block vb-md-empty",
-        text: "No comments yet. Use the box below to leave feedback, review notes, or ![[screenshot.png]] embeds.",
+      wrap.createEl("p", {
+        cls: "vb-md-empty vb-comments-empty",
+        text: "No comments yet.",
       });
       return;
     }
@@ -973,7 +1641,7 @@ export class CardDetailModal extends Modal {
         }
         if (!isConfirmDel) {
           this.pendingDeleteComment = identity;
-          this.renderScrollBody(identity);
+          this.renderScrollBody({ commentDelete: identity });
           return;
         }
         delBtn.disabled = true;
@@ -1033,6 +1701,9 @@ export class CardDetailModal extends Modal {
         }
       }
     });
+    attachImagePasteHandler(this.app, ta, () => this.attachmentSourcePath(), (val) => {
+      this.editingCommentDraft = val;
+    });
     requestAnimationFrame(() => ta.focus());
   }
 
@@ -1084,6 +1755,7 @@ export class CardDetailModal extends Modal {
     try {
       let found = true;
       await this.runNoteMutation((latestNote) => {
+        found = true;
         const match = findMatchingComment(latestNote, target);
         if (!match) {
           found = false;
@@ -1111,6 +1783,7 @@ export class CardDetailModal extends Modal {
     try {
       let found = true;
       await this.runNoteMutation((latestNote) => {
+        found = true;
         const match = findMatchingComment(latestNote, target);
         if (!match) {
           found = false;
@@ -1132,11 +1805,12 @@ export class CardDetailModal extends Modal {
     }
   }
 
-  private renderRail(focusRemoveBtn = false): void {
+  private renderRail(focusOpts?: { removeBtn?: boolean; tagInput?: boolean }): void {
     const rail = this.railEl;
     if (!rail || this.closed) return;
     rail.empty();
     this.railInputs.clear();
+    this.tagDraftInput = null;
 
     const ctx = this.liveContext();
     if (!ctx) {
@@ -1148,76 +1822,39 @@ export class CardDetailModal extends Modal {
     }
 
     const { board, column, card } = ctx;
-    const settings = this.opts.getSettings();
 
-    // Column / Status select
+    // 1. Column / Status with visible chevron & rawHeading fallback
     const statusField = rail.createDiv({ cls: "vb-field" });
     const statusId = `${this.idPrefix}-status`;
     statusField.createEl("label", { text: "Column / Status", attr: { for: statusId } });
-    const select = statusField.createEl("select", { attr: { id: statusId } });
+    const selectWrap = statusField.createDiv({ cls: "vb-select-wrap" });
+    const select = selectWrap.createEl("select", { attr: { id: statusId } });
     for (const col of board.columns) {
       const opt = select.createEl("option", {
         value: col.id,
         text: col.title,
+        attr: { "data-raw-heading": col.rawHeading },
       });
       if (col.id === column.id) opt.selected = true;
     }
+    const chev = selectWrap.createSpan({ cls: "vb-select-chevron", attr: { "aria-hidden": "true" } });
+    setIcon(chev, "chevron-down");
     select.addEventListener("change", () => {
-      void this.handleColumnChange(select.value);
+      const selectedOpt = select.options[select.selectedIndex];
+      const rawHeading = selectedOpt?.getAttribute("data-raw-heading") ?? "";
+      void this.handleColumnChange(select.value, rawHeading);
     });
 
-    // Tags (diff strictly against this card's own previous tags)
-    this.addTextField(rail, {
-      key: "tags",
-      label: "Tags",
-      value: card.tags.join(" "),
-      placeholder: "#code #security",
-      onCommit: async (val, inputEl) => {
-        const nextTags = normalizeTagList(val);
-        const normalizedStr = nextTags.join(" ");
-        inputEl.value = normalizedStr;
+    // 2. Tags as chips + board-tag autocomplete
+    this.renderTagChipEditor(rail, board, card, Boolean(focusOpts?.tagInput));
 
-        let prevCardTags: string[] = [];
-        let changed = false;
-        const updated = await this.opts.mutateBoard(this.locator, ({ card: liveCard }) => {
-          prevCardTags = [...liveCard.tags];
-          if (normalizedStr === liveCard.tags.join(" ")) return false;
-          liveCard.tags = nextTags;
-          liveCard.dirty = true;
-          changed = true;
-        });
-        if (!updated) {
-          new Notice("Card no longer exists on the board.");
-          return;
-        }
-        this.locator = locatorFromCard(updated.card);
-        this.markRailCommitted("tags", normalizedStr);
-        if (!changed) return;
-
-        if (this.noteFile) {
-          const prevLower = new Set(prevCardTags.map((t) => t.replace(/^#/, "").toLowerCase()));
-          await this.runNoteMutation((latestNote) => {
-            const kept = latestNote.meta.tags.filter(
-              (t) => t.toLowerCase() === "kanban-card" || !prevLower.has(t.toLowerCase()),
-            );
-            setFrontmatterTags(latestNote, [
-              ...kept,
-              ...nextTags.map((t) => t.replace(/^#/, "")),
-            ]);
-            setFrontmatterField(latestNote, "updated", formatLocalDate());
-            return true;
-          });
-          if (!this.closed) this.renderRail();
-        }
-      },
-    });
-
+    // 3. Track
     if (card.ticketId) {
       this.addTextField(rail, {
         key: "track",
         label: "Track",
         value: card.track ?? "",
-        placeholder: "v1, v2, paper, app",
+        placeholder: "e.g. v1, v2, paper",
         mono: true,
         onCommit: async (val, inputEl) => {
           const stripped = val.replace(/[[\]\s]+/g, "").trim();
@@ -1242,11 +1879,12 @@ export class CardDetailModal extends Modal {
       });
     }
 
+    // 4. Due note
     this.addTextField(rail, {
       key: "due",
       label: "Due note",
       value: card.dueNote ?? "",
-      placeholder: "Jan–Feb 2027",
+      placeholder: "e.g. 2026-12-20 or Jan–Feb 2027",
       onCommit: async (val, inputEl) => {
         const next = val.trim() || null;
         inputEl.value = next ?? "";
@@ -1264,11 +1902,12 @@ export class CardDetailModal extends Modal {
       },
     });
 
+    // 5. Inline board note
     this.addTextField(rail, {
       key: "inline",
       label: "Inline board note",
       value: card.inlineNote ?? "",
-      placeholder: "Pending: ...",
+      placeholder: "e.g. Pending: ...",
       onCommit: async (val, inputEl) => {
         const next = val.trim() || null;
         inputEl.value = next ?? "";
@@ -1286,32 +1925,57 @@ export class CardDetailModal extends Modal {
       },
     });
 
+    // 6. Collapsible Development group (driven by board `metadata-keys` when present)
     if (card.ticketId) {
-      rail.createDiv({ cls: "vb-rail-sep" });
+      const devSpecs = resolveDevFields(board);
+      const populatedCount = devSpecs.filter((spec) =>
+        Boolean(this.note ? getFrontmatterValue(this.note, spec.key) : ""),
+      ).length;
+      const shouldOpen = this.devGroupOpen ?? populatedCount > 0;
 
+      const details = rail.createEl("details", { cls: "vb-dev-group" });
+      details.open = shouldOpen;
+      const summary = details.createEl("summary", { cls: "vb-dev-summary" });
+      const sumLeft = summary.createSpan({ cls: "vb-dev-summary-left" });
+      const sumChev = sumLeft.createSpan({ cls: "vb-dev-chev", attr: { "aria-hidden": "true" } });
+      setIcon(sumChev, "chevron-right");
+      sumLeft.createSpan({ text: "Development" });
+      const devCount = summary.createSpan({
+        cls: "vb-dev-count",
+        text: `${populatedCount}/${devSpecs.length}`,
+      });
+      devCount.hidden = populatedCount === 0;
+      details.addEventListener("toggle", () => {
+        this.devGroupOpen = details.open;
+      });
+
+      const body = details.createDiv({ cls: "vb-dev-body" });
+      const repoUrl = this.resolveRepoUrl(board);
+      for (const spec of devSpecs) {
+        const currentVal = this.note ? getFrontmatterValue(this.note, spec.key) : "";
+        this.addMetaField(body, spec, currentVal, repoUrl);
+      }
+
+      // 7. Created / Updated dates at bottom
       const meta = this.note?.meta;
-      this.addMetaField(rail, "version", "Version", meta?.version ?? "", "0.42.0", true);
-      this.addMetaField(rail, "review", "Review", meta?.review ?? "", "Approved (Round 2)", false);
-      this.addMetaField(rail, "branch", "Branch", meta?.branch ?? "", "feat/...", true);
-      this.addMetaField(rail, "pr", "PR", meta?.pr ?? "", "#129", true);
-
       const dates = rail.createDiv({ cls: "vb-rail-dates" });
       const createdBox = dates.createDiv();
       createdBox.createDiv({ cls: "vb-date-label", text: "Created" });
-      createdBox.createDiv({ cls: "vb-date-val", text: meta?.created || "—" });
+      createdBox.createDiv({
+        cls: "vb-date-val",
+        text: meta?.created || "—",
+        attr: { "data-vb-date": "created" },
+      });
       const updatedBox = dates.createDiv();
       updatedBox.createDiv({ cls: "vb-date-label", text: "Updated" });
-      updatedBox.createDiv({ cls: "vb-date-val", text: meta?.updated || "—" });
+      updatedBox.createDiv({
+        cls: "vb-date-val",
+        text: meta?.updated || "—",
+        attr: { "data-vb-date": "updated" },
+      });
 
-      const planned = plannedNotePathForCard(
-        board,
-        this.opts.boardFile,
-        card,
-        settings.defaultCardsFolder,
-      );
-      if (planned) {
-        const wikiBox = rail.createDiv({ cls: "vb-wiki-box" });
-        wikiBox.textContent = this.noteFile ? `[[${planned}]]` : `Lazy note: [[${planned}]]`;
+      if (!this.noteFile) {
+        rail.createEl("p", { cls: "vb-no-note-hint", text: "No note yet" });
       }
     }
 
@@ -1328,7 +1992,7 @@ export class CardDetailModal extends Modal {
     removeBtn.addEventListener("click", () => {
       if (!this.confirmRemoveCard) {
         this.confirmRemoveCard = true;
-        this.renderRail(true);
+        this.renderRail({ removeBtn: true });
         return;
       }
       removeBtn.disabled = true;
@@ -1351,8 +2015,210 @@ export class CardDetailModal extends Modal {
           );
         });
     });
-    if (focusRemoveBtn) {
+    if (focusOpts?.removeBtn) {
       requestAnimationFrame(() => removeBtn.focus());
+    }
+  }
+
+  private resolveRepoUrl(board: ParsedBoard): string | null {
+    const boardRepo = board.settings["repo-url"];
+    if (typeof boardRepo === "string" && boardRepo.trim()) return boardRepo.trim();
+    if (this.note) {
+      const noteRepo = getFrontmatterValue(this.note, "repo");
+      if (noteRepo) return noteRepo;
+    }
+    return null;
+  }
+
+  private renderTagChipEditor(
+    rail: HTMLElement,
+    board: ParsedBoard,
+    card: BoardCard,
+    refocusInput: boolean,
+  ): void {
+    const field = rail.createDiv({ cls: "vb-field" });
+    const inputId = `${this.idPrefix}-tags`;
+    field.createEl("label", { text: "Tags", attr: { for: inputId } });
+
+    const editor = field.createDiv({ cls: "vb-tag-editor" });
+    for (const tag of card.tags) {
+      const chip = editor.createSpan({
+        cls: "vb-tag vb-tag-chip",
+        attr: { "data-c": resolveTagPaletteKey(tag) },
+      });
+      chip.createSpan({ text: tag });
+      const rm = chip.createEl("button", {
+        cls: "vb-tag-rm",
+        type: "button",
+        attr: { "aria-label": `Remove ${tag}`, title: `Remove ${tag}` },
+      });
+      setIcon(rm, "x");
+      // Prevent tag input blur from firing a racing re-render before click completes
+      rm.addEventListener("mousedown", (evt) => evt.preventDefault());
+      rm.addEventListener("click", () => {
+        if (rm.disabled) return;
+        rm.disabled = true;
+        const lowerTag = tag.toLowerCase();
+        void this.commitTagsTransform(
+          (liveTags) => liveTags.filter((t) => t.toLowerCase() !== lowerTag),
+          false,
+        ).finally(() => {
+          rm.disabled = false;
+        });
+      });
+    }
+
+    const input = editor.createEl("input", {
+      type: "text",
+      cls: "vb-tag-input",
+      attr: {
+        id: inputId,
+        placeholder: card.tags.length > 0 ? "Add..." : "e.g. #code",
+        autocomplete: "off",
+      },
+    });
+    this.tagDraftInput = input;
+
+    const suggestionsEl = field.createDiv({ cls: "vb-tag-suggestions" });
+    suggestionsEl.hidden = true;
+
+    const allBoardTags = collectTags(board);
+
+    const refreshSuggestions = () => {
+      const liveTags = this.liveContext()?.card.tags ?? card.tags;
+      const activeSet = new Set(liveTags.map((t) => t.toLowerCase()));
+      const query = input.value.replace(/^#+/, "").trim().toLowerCase();
+      const matches = allBoardTags
+        .filter((t) => !activeSet.has(t.toLowerCase()))
+        .filter((t) => !query || t.toLowerCase().includes(query))
+        .slice(0, 8);
+      suggestionsEl.empty();
+      if (matches.length === 0) {
+        suggestionsEl.hidden = true;
+        return;
+      }
+      suggestionsEl.hidden = false;
+      for (const candidate of matches) {
+        const btn = suggestionsEl.createEl("button", {
+          cls: "vb-tag vb-tag-suggest",
+          type: "button",
+          text: candidate,
+          attr: { "data-c": resolveTagPaletteKey(candidate) },
+        });
+        // mousedown preventDefault preserves focus on mouse click; click supports keyboard Enter/Space
+        btn.addEventListener("mousedown", (evt) => evt.preventDefault());
+        btn.addEventListener("click", () => {
+          input.value = "";
+          void this.commitTagsTransform(
+            (currentTags) => mergeTagsUnique(currentTags, [candidate]),
+            true,
+          );
+        });
+      }
+    };
+
+    const commitInput = (keepFocus: boolean) => {
+      const raw = input.value.trim();
+      if (!raw) return;
+      const parsed = normalizeTagList(raw);
+      if (parsed.length === 0) {
+        new Notice("Tags must start with a letter (e.g. #code, #security).");
+        input.value = "";
+        return;
+      }
+      input.value = "";
+      void this.commitTagsTransform(
+        (currentTags) => mergeTagsUnique(currentTags, parsed),
+        keepFocus,
+      );
+    };
+
+    input.addEventListener("focus", refreshSuggestions);
+    input.addEventListener("input", refreshSuggestions);
+    input.addEventListener("keydown", (evt) => {
+      if (evt.key === "Enter" || evt.key === ",") {
+        evt.preventDefault();
+        commitInput(true);
+      } else if (evt.key === "Escape") {
+        if (input.value) {
+          evt.preventDefault();
+          evt.stopPropagation();
+          input.value = "";
+          refreshSuggestions();
+        }
+        suggestionsEl.hidden = true;
+      }
+    });
+    const fieldDoc = field.ownerDocument;
+    const fieldWin = fieldDoc.defaultView ?? window;
+    field.addEventListener("focusout", () => {
+      fieldWin.setTimeout(() => {
+        if (
+          this.closed ||
+          !field.isConnected ||
+          field.contains(fieldDoc.activeElement) ||
+          (this.discardBarEl && !this.discardBarEl.hidden)
+        ) {
+          return;
+        }
+        if (input.value.trim()) {
+          commitInput(false);
+        }
+        suggestionsEl.hidden = true;
+      }, 120);
+    });
+
+    if (refocusInput) {
+      requestAnimationFrame(() => input.focus());
+    }
+  }
+
+  /** Applies tag updates against live `card.tags` inside `mutateBoard` to avoid wiping concurrent tags. */
+  private async commitTagsTransform(
+    transform: (liveTags: string[]) => string[],
+    refocusTagInput: boolean,
+  ): Promise<void> {
+    try {
+      let added: string[] = [];
+      let removedLower = new Set<string>();
+      let changed = false;
+
+      const updated = await this.opts.mutateBoard(this.locator, ({ card: liveCard }) => {
+        const prev = [...liveCard.tags];
+        const next = transform(prev);
+        if (next.join(" ") === prev.join(" ")) return false;
+        const prevSet = new Set(prev.map((t) => t.replace(/^#/, "").toLowerCase()));
+        const nextSet = new Set(next.map((t) => t.replace(/^#/, "").toLowerCase()));
+        removedLower = new Set(Array.from(prevSet).filter((t) => !nextSet.has(t)));
+        added = next
+          .map((t) => t.replace(/^#/, ""))
+          .filter((t) => !prevSet.has(t.toLowerCase()));
+        liveCard.tags = next;
+        liveCard.dirty = true;
+        changed = true;
+      });
+      if (!updated) {
+        new Notice("Card no longer exists on the board.");
+        return;
+      }
+      this.locator = locatorFromCard(updated.card);
+
+      if (changed && this.noteFile) {
+        await this.runNoteMutation((latestNote) => {
+          const kept = latestNote.meta.tags.filter(
+            (t) => t.toLowerCase() === "kanban-card" || !removedLower.has(t.toLowerCase()),
+          );
+          setFrontmatterTags(latestNote, [...kept, ...added]);
+          setFrontmatterField(latestNote, "updated", formatLocalDate());
+          return true;
+        });
+      }
+
+      if (!this.closed) {
+        this.renderRail({ tagInput: refocusTagInput });
+      }
+    } catch (err) {
+      new Notice(`Could not update tags: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -1371,7 +2237,7 @@ export class CardDetailModal extends Modal {
       mono?: boolean;
       onCommit: (value: string, inputEl: HTMLInputElement) => Promise<void>;
     },
-  ): void {
+  ): { field: HTMLElement; input: HTMLInputElement } {
     const field = parent.createDiv({ cls: "vb-field" });
     const id = `${this.idPrefix}-${cfg.key}`;
     field.createEl("label", { text: cfg.label, attr: { for: id } });
@@ -1396,97 +2262,205 @@ export class CardDetailModal extends Modal {
           entry.saving = false;
         });
     });
+    return { field, input };
   }
 
   private addMetaField(
     parent: HTMLElement,
-    key: "version" | "review" | "branch" | "pr",
-    label: string,
+    spec: DevFieldSpec,
     value: string,
-    placeholder: string,
-    mono: boolean,
+    repoUrl: string | null,
   ): void {
-    this.addTextField(parent, {
-      key: `meta-${key}`,
-      label,
-      value,
-      placeholder,
-      mono,
-      onCommit: async (nextVal, inputEl) => {
-        const clean = nextVal.trim();
-        inputEl.value = clean;
-        const prev = this.note?.meta[key] ?? "";
-        if (clean === prev) {
-          this.markRailCommitted(`meta-${key}`, clean);
-          return;
-        }
-        await this.runNoteMutation((latestNote) => {
-          if (latestNote.meta[key] === clean) return false;
-          setFrontmatterField(latestNote, key, clean);
-          setFrontmatterField(latestNote, "updated", formatLocalDate());
-          return true;
-        });
-        this.markRailCommitted(`meta-${key}`, clean);
-        if (!this.closed) {
-          this.renderHeaderMeta();
-          this.renderRail();
-        }
+    const field = parent.createDiv({ cls: "vb-field" });
+    const mapKey = `meta-${spec.key}`;
+    const id = `${this.idPrefix}-${mapKey}`;
+    field.createEl("label", { text: spec.label, attr: { for: id } });
+
+    const isBranch = spec.key.toLowerCase() === "branch";
+    const isPr = spec.key.toLowerCase() === "pr";
+    const row = isBranch || isPr ? field.createDiv({ cls: "vb-input-action-row" }) : field;
+
+    const isMultiLine = Boolean(this.note && isMultiLineFrontmatterField(this.note, spec.key));
+    const input = row.createEl("input", {
+      type: "text",
+      cls: spec.mono ? "vb-mono" : undefined,
+      attr: {
+        id,
+        placeholder: isMultiLine ? "Multi-line YAML (edit in note)" : spec.placeholder,
       },
     });
-  }
-
-  private async commitTitleChange(): Promise<void> {
-    if (!this.titleTa) return;
-    const raw = this.titleTa.value.replace(/[\r\n]+/g, " ").trim();
-    const current = this.liveContext();
-    if (!current) return;
-
-    if (!raw && !current.card.ticketId) {
-      this.titleTa.value = current.card.title;
-      this.autoGrowTitle();
+    input.value = value;
+    if (isMultiLine) {
+      input.disabled = true;
       return;
     }
 
-    // Extract any inline #tag tokens typed directly into the title
+    if (isBranch) {
+      const copyBtn = row.createEl("button", {
+        cls: "vb-btn vb-btn-ghost vb-field-action",
+        type: "button",
+        attr: { "aria-label": "Copy branch name", title: "Copy branch" },
+      });
+      setIcon(copyBtn, "copy");
+      copyBtn.hidden = value.trim() === "";
+      input.addEventListener("input", () => {
+        copyBtn.hidden = input.value.trim() === "";
+      });
+      copyBtn.addEventListener("click", () => {
+        const br = input.value.trim();
+        if (br) void this.copyWithFeedback(br, copyBtn, `Copied branch ${br}`);
+      });
+    }
+
+    if (isPr) {
+      const prLink = row.createEl("a", {
+        cls: "vb-btn vb-btn-ghost vb-field-action vb-pr-link",
+        attr: {
+          target: "_blank",
+          rel: "noopener noreferrer",
+          "aria-label": "Open pull request",
+          title: "Open PR link",
+        },
+      });
+      setIcon(prLink, "external-link");
+      const syncPrLink = (raw: string) => {
+        const href = resolvePrUrl(raw, repoUrl);
+        if (href) {
+          prLink.setAttribute("href", href);
+          prLink.hidden = false;
+        } else {
+          prLink.removeAttribute("href");
+          prLink.hidden = true;
+        }
+      };
+      syncPrLink(value);
+      input.addEventListener("input", () => syncPrLink(input.value));
+    }
+
+    const entry = { el: input, committed: value, saving: false };
+    this.railInputs.set(mapKey, entry);
+    input.addEventListener("change", () => {
+      const clean = input.value.trim();
+      input.value = clean;
+      const prev = this.note ? getFrontmatterValue(this.note, spec.key) : "";
+      if (clean === prev) {
+        this.markRailCommitted(mapKey, clean);
+        return;
+      }
+      entry.saving = true;
+      void this.runNoteMutation((latestNote) => {
+        if (getFrontmatterValue(latestNote, spec.key) === clean) return false;
+        if (!setCustomFrontmatterField(latestNote, spec.key, clean)) return false;
+        setFrontmatterField(latestNote, "updated", formatLocalDate());
+        return true;
+      })
+        .then(() => {
+          this.markRailCommitted(mapKey, clean);
+          if (this.closed) return;
+          this.renderHeaderMeta();
+          const active = this.contentEl.ownerDocument.activeElement;
+          const editingOtherRailField = Boolean(
+            active &&
+              active !== input &&
+              this.railEl?.contains(active) &&
+              (active.tagName === "INPUT" ||
+                active.tagName === "TEXTAREA" ||
+                active.tagName === "SELECT"),
+          );
+          if (editingOtherRailField) {
+            this.syncRailMetaIndicators();
+          } else {
+            this.renderRail();
+          }
+        })
+        .catch((err) => {
+          new Notice(
+            `Could not update ${spec.label}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        })
+        .finally(() => {
+          entry.saving = false;
+        });
+    });
+  }
+
+  /** Refreshes count/date badges in place so tabbing rapidly across Development inputs never drops keystrokes. */
+  private syncRailMetaIndicators(): void {
+    const rail = this.railEl;
+    const ctx = this.liveContext();
+    if (!rail || !ctx) return;
+    const devSpecs = resolveDevFields(ctx.board);
+    const populatedCount = devSpecs.filter((spec) =>
+      Boolean(this.note ? getFrontmatterValue(this.note, spec.key) : ""),
+    ).length;
+    const countEl = rail.querySelector<HTMLElement>(".vb-dev-count");
+    if (countEl) {
+      countEl.textContent = `${populatedCount}/${devSpecs.length}`;
+      countEl.hidden = populatedCount === 0;
+    }
+    const createdEl = rail.querySelector<HTMLElement>('[data-vb-date="created"]');
+    if (createdEl) createdEl.textContent = this.note?.meta.created || "—";
+    const updatedEl = rail.querySelector<HTMLElement>('[data-vb-date="updated"]');
+    if (updatedEl) updatedEl.textContent = this.note?.meta.updated || "—";
+    if (this.noteFile) {
+      rail.querySelector(".vb-no-note-hint")?.remove();
+    }
+  }
+
+  private async commitTitleChange(): Promise<void> {
+    if (!this.titleTa || !this.editingTitle) return;
+    const raw = this.titleTa.value.replace(/[\r\n]+/g, " ").trim();
+    const current = this.liveContext();
+    this.editingTitle = false;
+    this.titleDraft = "";
+
+    if (!current) {
+      this.renderTitleArea();
+      return;
+    }
+
+    if (!raw && !current.card.ticketId) {
+      this.renderTitleArea();
+      return;
+    }
+
     const { tags: extractedTags, text: cleanedTitle } = extractTagsAndCleanText(raw);
-    const nextTitle = cleanedTitle;
+    const nextTitle = !current.card.ticketId && !cleanedTitle ? raw : cleanedTitle;
+    const tagsToAdd = !current.card.ticketId && !cleanedTitle ? [] : extractedTags;
     const mergedTags =
-      extractedTags.length > 0
-        ? mergeTagsUnique(current.card.tags, extractedTags)
-        : current.card.tags;
+      tagsToAdd.length > 0 ? mergeTagsUnique(current.card.tags, tagsToAdd) : current.card.tags;
 
     if (
       nextTitle === current.card.title &&
       mergedTags.join(" ") === current.card.tags.join(" ")
     ) {
-      this.titleTa.value = nextTitle;
-      this.autoGrowTitle();
+      this.renderTitleArea();
       return;
     }
 
     try {
       const updated = await this.opts.mutateBoard(this.locator, ({ card }) => {
         card.title = nextTitle;
-        if (extractedTags.length > 0) {
-          card.tags = mergeTagsUnique(card.tags, extractedTags);
+        if (tagsToAdd.length > 0) {
+          card.tags = mergeTagsUnique(card.tags, tagsToAdd);
         }
         card.dirty = true;
       });
       if (!updated) {
         new Notice("Card no longer exists on the board.");
+        this.renderTitleArea();
         return;
       }
       this.locator = locatorFromCard(updated.card);
-      this.titleTa.value = updated.card.title;
-      this.autoGrowTitle();
+      this.renderTitleArea();
 
       if (this.noteFile) {
         await this.runNoteMutation((latestNote) => {
           updateNoteHeadingTitle(latestNote, updated.card.ticketId, updated.card.title);
-          if (extractedTags.length > 0) {
+          if (tagsToAdd.length > 0) {
             setFrontmatterTags(latestNote, [
               ...latestNote.meta.tags,
-              ...extractedTags.map((t) => t.replace(/^#/, "")),
+              ...tagsToAdd.map((t) => t.replace(/^#/, "")),
             ]);
           }
           setFrontmatterField(latestNote, "updated", formatLocalDate());
@@ -1496,38 +2470,63 @@ export class CardDetailModal extends Modal {
       if (!this.closed) this.renderRail();
     } catch (err) {
       new Notice(`Could not save title: ${err instanceof Error ? err.message : String(err)}`);
+      if (!this.closed) this.renderTitleArea();
     }
   }
 
-  private async handleColumnChange(targetColId: string): Promise<void> {
+  private async handleColumnChange(targetColId: string, targetRawHeading: string): Promise<void> {
     try {
       let targetTitle = "";
+      let targetCategory: ColumnCategory | null = null;
       let wipWarning: string | null = null;
+      let missingColumn = false;
       const settings = this.opts.getSettings();
+      const cardLabel = this.locator.ticketId ?? "card";
 
-      const updated = await this.opts.mutateBoard(this.locator, ({ board, column, card, index }) => {
-        if (column.id === targetColId) return false;
-        const targetCol = board.columns.find((c) => c.id === targetColId);
-        if (!targetCol || index < 0 || index >= column.cards.length) return false;
+      const updated = await this.opts.mutateBoard(
+        this.locator,
+        ({ board, column, card, index }) => {
+          const targetCol =
+            board.columns.find((c) => c.id === targetColId) ??
+            (targetRawHeading
+              ? board.columns.find((c) => c.rawHeading === targetRawHeading)
+              : undefined);
+          if (!targetCol) {
+            missingColumn = true;
+            return false;
+          }
+          if (column.id === targetCol.id) return false;
+          if (index < 0 || index >= column.cards.length) return false;
 
-        column.cards.splice(index, 1);
-        applyColumnMoveToCard(card, targetCol.category, settings.stampDoneDate);
-        targetCol.cards.unshift(card);
-        targetTitle = targetCol.title;
+          column.cards.splice(index, 1);
+          applyColumnMoveToCard(card, targetCol.category, settings.stampDoneDate);
+          targetCol.cards.unshift(card);
+          targetTitle = targetCol.title;
+          targetCategory = targetCol.category;
 
-        const activeCount = targetCol.cards.filter((c) => !c.isRuleOrNote).length;
-        if (targetCol.wipLimit !== null && activeCount > targetCol.wipLimit) {
-          wipWarning = `${targetCol.title} is now at ${activeCount}/${targetCol.wipLimit} (soft WIP limit).`;
-        }
-      });
+          const activeCount = targetCol.cards.filter((c) => !c.isRuleOrNote).length;
+          if (targetCol.wipLimit !== null && activeCount > targetCol.wipLimit) {
+            wipWarning = `${targetCol.title} is now at ${activeCount}/${targetCol.wipLimit} (soft WIP limit).`;
+          }
+        },
+        `Moved ${cardLabel}`,
+      );
 
       if (!updated) {
         new Notice("Could not move card: it was removed or changed externally.");
         if (!this.closed) this.renderRail();
         return;
       }
+      if (missingColumn) {
+        new Notice("Target column no longer exists on the board.");
+        if (!this.closed) this.renderRail();
+        return;
+      }
       this.locator = locatorFromCard(updated.card);
 
+      if (targetCategory !== null) {
+        this.opts.onCardMovedColumn?.(updated.card, targetCategory);
+      }
       if (wipWarning) new Notice(wipWarning);
 
       if (targetTitle && this.noteFile) {
@@ -1604,6 +2603,7 @@ export class CardDetailModal extends Modal {
       let finalContent = "";
 
       await this.app.vault.process(file, (latestMd) => {
+        applied = false;
         const parsed = parseCardNote(latestMd);
         const shouldWrite = mutator(parsed);
         latestParsed = parsed;
@@ -1626,21 +2626,5 @@ export class CardDetailModal extends Modal {
       }
       return applied;
     });
-  }
-
-  private async handleOpenFullNote(): Promise<void> {
-    if (this.hasUnsavedDraft()) {
-      this.showDiscardBar();
-      return;
-    }
-    try {
-      const file = await this.enqueueWrite(() => this.ensureNoteFile());
-      const targetPath = file.path;
-      this.forceClosing = true;
-      this.close();
-      await this.app.workspace.openLinkText(targetPath, this.opts.boardFile.path, false);
-    } catch (err) {
-      new Notice(`Could not open note: ${err instanceof Error ? err.message : String(err)}`);
-    }
   }
 }

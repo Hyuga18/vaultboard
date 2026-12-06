@@ -1,6 +1,6 @@
-# VaultBoard (`v0.1.0`)
+# VaultBoard (`v0.2.0`)
 
-Plain-Markdown Obsidian Kanban plugin with bold ticket ID pills, soft WIP limits, wide 2-column card detail modals, clickable checklists, and dated comment threads with native `![[image.png]]` embed rendering.
+Plain-Markdown Obsidian Kanban plugin with bold ticket ID pills, collapsible columns, soft WIP limits, wide 2-column card detail modals, editable checklists, tag chip autocomplete, screenshot pasting (`Ctrl/⌘+V`), and dated comment threads with native `![[image.png]]` embed rendering.
 
 ## Compatibility
 
@@ -23,7 +23,7 @@ Once you want VaultBoard to open every `kanban-plugin: board` note automatically
 ## Local development
 
 ```bash
-npm install        # or pnpm install
+npm install
 npm run typecheck
 npm test
 npm run build:vault

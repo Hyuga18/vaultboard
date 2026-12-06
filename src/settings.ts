@@ -9,6 +9,7 @@ export const DEFAULT_SETTINGS: VaultBoardPluginSettings = {
   defaultCardsFolder: "15 Kanban/Cards",
   stampDoneDate: true,
   compactByDefault: false,
+  archiveAfterDays: 14,
 };
 
 export class VaultBoardSettingTab extends PluginSettingTab {
@@ -98,5 +99,30 @@ export class VaultBoardSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         }),
       );
+
+    new Setting(containerEl)
+      .setName("Archive Done cards after (days)")
+      .setDesc("Used by the 'Archive Done cards older than N days' command (default: 14).")
+      .addText((text) => {
+        text
+          .setPlaceholder("14")
+          .setValue(String(this.plugin.settings.archiveAfterDays))
+          .onChange(async (value) => {
+            const parsed = Number.parseInt(value.trim(), 10);
+            if (!Number.isFinite(parsed) || parsed < 1 || parsed > 3650) return;
+            this.plugin.settings.archiveAfterDays = parsed;
+            await this.plugin.saveSettings();
+          });
+        text.inputEl.type = "number";
+        text.inputEl.min = "1";
+        text.inputEl.max = "3650";
+        text.inputEl.addEventListener("blur", () => {
+          const parsed = Number.parseInt(text.getValue().trim(), 10);
+          if (!Number.isFinite(parsed) || parsed < 1 || parsed > 3650) {
+            new Notice("Enter a whole number of days between 1 and 3650.");
+            text.setValue(String(this.plugin.settings.archiveAfterDays));
+          }
+        });
+      });
   }
 }

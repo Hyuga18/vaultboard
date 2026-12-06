@@ -9,10 +9,12 @@ import {
 } from "obsidian";
 import {
   createStarterBoardMarkdown,
+  formatLocalDate,
   isSafeVaultPath,
 } from "./parser/board-md";
 import { DEFAULT_SETTINGS, VaultBoardSettingTab } from "./settings";
-import type { VaultBoardPluginSettings } from "./types";
+import { isSafeMapKey, sanitizeMoveDates, type MoveDateMap } from "./state/numbering";
+import type { ColumnCategory, VaultBoardPluginSettings } from "./types";
 import { VIEW_TYPE_VAULTBOARD, VaultBoardView } from "./ui/board-view";
 import { ensureFolderExists } from "./ui/note-io";
 
@@ -21,6 +23,8 @@ const BOUNCE_MAX_SWITCHES = 3;
 
 export default class VaultBoardPlugin extends Plugin {
   settings: VaultBoardPluginSettings = { ...DEFAULT_SETTINGS };
+  private moveDates: MoveDateMap = Object.create(null);
+  private settingsSaveQueue: Promise<void> = Promise.resolve();
 
   /** Tracks leaves explicitly switched to raw Markdown so auto-open does not bounce back. */
   private markdownBypass = new WeakMap<WorkspaceLeaf, string>();
@@ -38,6 +42,16 @@ export default class VaultBoardPlugin extends Plugin {
           getSettings: () => this.settings,
           switchLeafToMarkdown: (targetLeaf, file) =>
             this.switchLeafToMarkdown(targetLeaf, file),
+          getMoveDate: (boardPath, ticketId) =>
+            isSafeMapKey(boardPath) && isSafeMapKey(ticketId)
+              ? (this.moveDates[boardPath]?.[ticketId] ?? null)
+              : null,
+          recordMoveDate: (boardPath, ticketId, category) =>
+            this.recordMoveDate(boardPath, ticketId, category),
+          setMoveDate: (boardPath, ticketId, date) =>
+            this.setMoveDate(boardPath, ticketId, date),
+          renameMoveDates: (oldPath, newPath) =>
+            this.renameMoveDates(oldPath, newPath),
         }),
     );
 
@@ -90,6 +104,19 @@ export default class VaultBoardPlugin extends Plugin {
       },
     });
 
+    this.addCommand({
+      id: "archive-old-done-cards",
+      name: "Archive Done cards older than N days",
+      checkCallback: (checking) => {
+        const view = this.app.workspace.getActiveViewOfType(VaultBoardView);
+        if (!view) return false;
+        if (!checking) {
+          view.openArchiveDialog();
+        }
+        return true;
+      },
+    });
+
     this.registerEvent(
       this.app.workspace.on("file-menu", (menu, file) => {
         if (!(file instanceof TFile) || file.extension.toLowerCase() !== "md") return;
@@ -131,12 +158,67 @@ export default class VaultBoardPlugin extends Plugin {
   }
 
   async loadSettings(): Promise<void> {
-    const saved = (await this.loadData()) as Partial<VaultBoardPluginSettings> | null;
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, saved ?? {});
+    const raw = await this.loadData();
+    const data =
+      raw && typeof raw === "object" && !Array.isArray(raw)
+        ? (raw as Partial<VaultBoardPluginSettings> & { moveDates?: unknown })
+        : {};
+    const { moveDates, ...rest } = data;
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, rest);
+    if (
+      !Number.isFinite(this.settings.archiveAfterDays) ||
+      this.settings.archiveAfterDays < 1
+    ) {
+      this.settings.archiveAfterDays = DEFAULT_SETTINGS.archiveAfterDays;
+    }
+    this.moveDates = sanitizeMoveDates(moveDates);
   }
 
   async saveSettings(): Promise<void> {
-    await this.saveData(this.settings);
+    const task = () => this.saveData({ ...this.settings, moveDates: this.moveDates });
+    const run = this.settingsSaveQueue.then(task, task);
+    this.settingsSaveQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    await run;
+  }
+
+  private saveSettingsBackground(): void {
+    void this.saveSettings().catch(() => {
+      // Non-fatal background persistence for auxiliary move-date metadata.
+    });
+  }
+
+  private setMoveDate(boardPath: string, ticketId: string, date: string | null): void {
+    if (!isSafeMapKey(boardPath) || !isSafeMapKey(ticketId)) return;
+    if (date) {
+      if (!this.moveDates[boardPath]) {
+        this.moveDates[boardPath] = Object.create(null);
+      }
+      this.moveDates[boardPath][ticketId] = date;
+    } else if (this.moveDates[boardPath]) {
+      delete this.moveDates[boardPath][ticketId];
+      if (Object.keys(this.moveDates[boardPath]).length === 0) {
+        delete this.moveDates[boardPath];
+      }
+    }
+    this.saveSettingsBackground();
+  }
+
+  private recordMoveDate(boardPath: string, ticketId: string, category: ColumnCategory): void {
+    const nextDate =
+      category === "progress" || category === "waiting" ? formatLocalDate() : null;
+    this.setMoveDate(boardPath, ticketId, nextDate);
+  }
+
+  private renameMoveDates(oldPath: string, newPath: string): void {
+    if (!isSafeMapKey(oldPath) || !isSafeMapKey(newPath) || oldPath === newPath) return;
+    const bucket = this.moveDates[oldPath];
+    if (!bucket) return;
+    this.moveDates[newPath] = bucket;
+    delete this.moveDates[oldPath];
+    this.saveSettingsBackground();
   }
 
   async openFileAsBoard(leaf: WorkspaceLeaf, file: TFile): Promise<void> {

@@ -1,25 +1,42 @@
-import { existsSync, readFileSync } from "node:fs";
+import { accessSync, constants, readFileSync } from "node:fs";
 import { join } from "node:path";
+
+function isReadableFile(filePath: string): boolean {
+  try {
+    accessSync(filePath, constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
 import { describe, expect, it } from "vitest";
 import {
   addChecklistItem,
   appendComment,
   createCardNoteMarkdown,
+  deleteChecklistItem,
   deleteComment,
   findMatchingChecklistItem,
   findMatchingComment,
   findSection,
+  findSectionByHeading,
   findSections,
   formatYamlScalar,
   getChecklistItems,
   getComments,
+  getFrontmatterValue,
+  getSectionBodyText,
+  isMultiLineFrontmatterField,
   parseCardNote,
   serializeCardNote,
+  setCustomFrontmatterField,
   setFrontmatterField,
   setFrontmatterTags,
   setSectionBody,
+  setSectionBodyByHeading,
   summarizeCardNote,
   toggleChecklistItem,
+  updateChecklistItem,
   updateComment,
 } from "./card-note";
 
@@ -207,6 +224,113 @@ describe("card-note parser & serializer", () => {
     expect(serializeCardNote(parsed)).toBe(md);
   });
 
+  it("edits custom and duplicate H2 sections by exact heading & occurrence without dropping neighbors", () => {
+    const md = [
+      "## Decisions confirmed (2026-12-06)",
+      "",
+      "1. Original choice.",
+      "",
+      "## Notes",
+      "",
+      "First notes",
+      "",
+      "## Notes",
+      "",
+      "Second notes",
+    ].join("\n");
+    const parsed = parseCardNote(md);
+    expect(setSectionBodyByHeading(parsed, "Decisions confirmed (2026-12-06)", 0, "1. Updated choice.", "2026-12-07")).toBe(true);
+    expect(setSectionBodyByHeading(parsed, "Notes", 1, "Updated second notes", "2026-12-07")).toBe(true);
+    expect(getSectionBodyText(findSectionByHeading(parsed, "Notes", 0)?.section)).toBe("First notes");
+    expect(getSectionBodyText(findSectionByHeading(parsed, "Notes", 1)?.section)).toBe("Updated second notes");
+    expect(setSectionBodyByHeading(parsed, "Missing heading", 0, "x")).toBe(false);
+
+    // Strictly returns null when a duplicate occurrence was deleted externally (never clobbers index 0)
+    const single = parseCardNote("## Notes\n\nOnly one left");
+    expect(findSectionByHeading(single, "Notes", 1)).toBeNull();
+    expect(setSectionBodyByHeading(single, "Notes", 1, "Should not overwrite")).toBe(false);
+    expect(getSectionBodyText(findSectionByHeading(single, "Notes", 0)?.section)).toBe("Only one left");
+  });
+
+  it("updates checklist text while preserving sub-bullets, and deletes checklist items with attached sub-bullets", () => {
+    const parsed = parseCardNote(SAMPLE_NOTE);
+    const items = getChecklistItems(parsed);
+    expect(updateChecklistItem(parsed, items[0].sectionIndex, items[0].lineIndex, "Updated wording review:", "2026-12-07")).toBe(true);
+    const afterEdit = serializeCardNote(parsed);
+    expect(afterEdit).toContain("- [ ] Updated wording review:\n  - DPO name monitored.\n  - Retention sentence checked.");
+    expect(updateChecklistItem(parsed, items[0].sectionIndex, items[0].lineIndex, "   ")).toBe(false);
+
+    const updatedItems = getChecklistItems(parsed);
+    expect(deleteChecklistItem(parsed, updatedItems[0].sectionIndex, updatedItems[0].lineIndex, "2026-12-07")).toBe(true);
+    const afterDelete = serializeCardNote(parsed);
+    expect(afterDelete).not.toContain("Updated wording review:");
+    expect(afterDelete).not.toContain("DPO name monitored.");
+    expect(afterDelete).toContain("- [x] Pre-check done.");
+
+    // Blank lines inside indented sub-blocks (e.g. fenced code) are removed with their parent item
+    const fencedSub = parseCardNote(
+      [
+        "## Pending / follow-ups",
+        "",
+        "- [ ] Item with code block:",
+        "  ```txt",
+        "  line 1",
+        "",
+        "  line 2",
+        "  ```",
+        "- [ ] Survivor",
+      ].join("\n"),
+    );
+    const fItems = getChecklistItems(fencedSub);
+    expect(fItems).toHaveLength(2);
+    expect(fItems[0].subLines).toContain("line 2");
+    deleteChecklistItem(fencedSub, fItems[0].sectionIndex, fItems[0].lineIndex, "2026-12-07");
+    const afterFenced = serializeCardNote(fencedSub);
+    expect(afterFenced).not.toContain("```");
+    expect(afterFenced).toContain("- [ ] Survivor");
+  });
+
+  it("reads and updates arbitrary safe custom frontmatter keys for per-board metadata-keys", () => {
+    const parsed = parseCardNote(SAMPLE_NOTE);
+    expect(getFrontmatterValue(parsed, "custom_owner")).toBe("meinard");
+    expect(getFrontmatterValue(parsed, "version")).toBe("0.42.0");
+    expect(getFrontmatterValue(parsed, "nonexistent")).toBe("");
+
+    expect(setCustomFrontmatterField(parsed, "custom_owner", "alice: lead")).toBe(true);
+    expect(setCustomFrontmatterField(parsed, "epic", "privacy-v2")).toBe(true);
+    expect(setCustomFrontmatterField(parsed, "bad key!", "nope")).toBe(false);
+    expect(setCustomFrontmatterField(parsed, "tags", "nope")).toBe(false);
+    expect(setCustomFrontmatterField(parsed, "Tags", "nope")).toBe(false);
+
+    const out = serializeCardNote(parsed);
+    expect(out).toContain('custom_owner: "alice: lead"');
+    expect(out).toContain("epic: privacy-v2");
+  });
+
+  it("refuses to overwrite multi-line YAML frontmatter lists or block scalars", () => {
+    const md = `---
+ticket: AU-40
+aliases:
+  - Privacy consent
+  - Sensitive data
+notes: |
+  Line 1
+  Line 2
+---
+
+# AU-40 — Test
+`;
+    const parsed = parseCardNote(md);
+    expect(isMultiLineFrontmatterField(parsed, "aliases")).toBe(true);
+    expect(isMultiLineFrontmatterField(parsed, "notes")).toBe(true);
+    expect(isMultiLineFrontmatterField(parsed, "ticket")).toBe(false);
+    expect(getFrontmatterValue(parsed, "aliases")).toBe("");
+    expect(getFrontmatterValue(parsed, "notes")).toBe("");
+    expect(setCustomFrontmatterField(parsed, "aliases", "overwrite")).toBe(false);
+    expect(setCustomFrontmatterField(parsed, "notes", "overwrite")).toBe(false);
+    expect(serializeCardNote(parsed)).toBe(md);
+  });
+
   it("preserves exact annotated H2 heading when editing body & inserts missing section before comments", () => {
     const parsed = parseCardNote(SAMPLE_NOTE);
     setSectionBody(parsed, "result", "Result", "Updated result text", "2026-12-07");
@@ -250,16 +374,18 @@ describe("card-note parser & serializer", () => {
     expect(parsed.sections[1].heading).toBe("Result");
   });
 
-  it("round-trips live AU-20.md and AU-19.md byte-for-byte (when present)", () => {
-    const files = [
-      join(VAULT_DIR, "15 Kanban/Cards/AniUgnay/AU-20.md"),
-      join(VAULT_DIR, "15 Kanban/Cards/AniUgnay/AU-19.md"),
-    ];
-    for (const filePath of files) {
-      if (!existsSync(filePath)) continue;
-      const raw = readFileSync(filePath, "utf8");
-      const parsed = parseCardNote(raw);
-      expect(serializeCardNote(parsed)).toBe(raw);
-    }
-  });
+  const liveNotes = [
+    { label: "AU-20.md", path: join(VAULT_DIR, "15 Kanban/Cards/AniUgnay/AU-20.md") },
+    { label: "AU-19.md", path: join(VAULT_DIR, "15 Kanban/Cards/AniUgnay/AU-19.md") },
+  ];
+  for (const { label, path: filePath } of liveNotes) {
+    it.skipIf(!isReadableFile(filePath))(
+      `round-trips live card note ${label} byte-for-byte`,
+      () => {
+        const raw = readFileSync(filePath, "utf8");
+        const parsed = parseCardNote(raw);
+        expect(serializeCardNote(parsed)).toBe(raw);
+      },
+    );
+  }
 });

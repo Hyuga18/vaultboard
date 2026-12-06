@@ -23,6 +23,7 @@ export interface BoardSettings {
   "new-note-template"?: string;
   "metadata-keys"?: MetadataKeySetting[];
   "vaultboard-prefix"?: string;
+  "repo-url"?: string;
   [key: string]: unknown;
 }
 
@@ -194,6 +195,7 @@ export interface CardSummary {
   review: string;
   branch: string;
   pr: string;
+  moved?: string;
   checklistDone: number;
   checklistTotal: number;
   commentCount: number;
@@ -212,4 +214,5 @@ export interface VaultBoardPluginSettings {
   defaultCardsFolder: string;
   stampDoneDate: boolean;
   compactByDefault: boolean;
+  archiveAfterDays: number;
 }

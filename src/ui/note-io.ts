@@ -1,6 +1,7 @@
 import {
   Component,
   MarkdownRenderer,
+  Notice,
   TFile,
   TFolder,
   normalizePath,
@@ -17,7 +18,179 @@ import type { BoardCard, BoardColumn, ParsedBoard } from "../types";
 
 const SAFE_TICKET_FILENAME_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const MAX_FOLDER_SCAN_DEPTH = 8;
+const MAX_PASTED_IMAGE_BYTES = 25 * 1024 * 1024;
+const ALLOWED_IMAGE_MIME_EXT: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/avif": "avif",
+};
 let renderSeq = 0;
+
+/** Maps safe raster image MIME types to file extensions (explicitly excludes SVG and prototype keys). */
+export function imageExtensionForMime(mime: string): string | null {
+  const key = mime.split(";")[0].trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(ALLOWED_IMAGE_MIME_EXT, key)
+    ? ALLOWED_IMAGE_MIME_EXT[key]
+    : null;
+}
+
+export function buildPastedImageFilename(ext: string, now = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp = [
+    now.getFullYear(),
+    pad(now.getMonth() + 1),
+    pad(now.getDate()),
+    pad(now.getHours()),
+    pad(now.getMinutes()),
+    pad(now.getSeconds()),
+  ].join("");
+  return `Pasted image ${stamp}.${ext}`;
+}
+
+export function validatePastedImageBlob(blob: Pick<Blob, "type" | "size">): string {
+  const ext = imageExtensionForMime(blob.type);
+  if (!ext) {
+    throw new Error(`Unsupported image type: ${blob.type || "unknown"}`);
+  }
+  if (blob.size <= 0) {
+    throw new Error("Pasted image is empty.");
+  }
+  if (blob.size > MAX_PASTED_IMAGE_BYTES) {
+    throw new Error("Pasted image exceeds the 25 MB limit.");
+  }
+  return ext;
+}
+
+export async function savePastedImageToVault(
+  app: App,
+  blob: Blob,
+  sourcePath: string,
+  now = new Date(),
+): Promise<{ file: TFile; embedMarkdown: string }> {
+  const ext = validatePastedImageBlob(blob);
+
+  const filename = buildPastedImageFilename(ext, now);
+  const rawDest = await app.fileManager.getAvailablePathForAttachment(filename, sourcePath);
+  const rawTrimmed = rawDest.trim().replace(/\/+$/g, "");
+  if (!isSafeVaultPath(rawTrimmed)) {
+    throw new Error(`Unsafe attachment path rejected: ${rawDest}`);
+  }
+  const destPath = normalizePath(rawTrimmed);
+  if (!isSafeVaultPath(destPath)) {
+    throw new Error(`Unsafe attachment path rejected: ${destPath}`);
+  }
+
+  const slashIdx = destPath.lastIndexOf("/");
+  if (slashIdx > 0) {
+    await ensureFolderExists(app, destPath.slice(0, slashIdx));
+  }
+
+  const bytes = await blob.arrayBuffer();
+  const created = await app.vault.createBinary(destPath, bytes);
+  const rawLink = app.fileManager.generateMarkdownLink(created, sourcePath);
+  const embedMarkdown = rawLink.startsWith("!") ? rawLink : `!${rawLink}`;
+  return { file: created, embedMarkdown };
+}
+
+/** Inserts text at a textarea's selection range without breaking surrounding draft text. */
+export function insertAtTextareaCursor(ta: HTMLTextAreaElement, snippet: string): void {
+  const start = ta.selectionStart ?? ta.value.length;
+  const end = ta.selectionEnd ?? ta.value.length;
+  const before = ta.value.slice(0, start);
+  const after = ta.value.slice(end);
+  const needSpaceBefore = before.length > 0 && !/[\s\n]$/.test(before);
+  const needSpaceAfter = after.length > 0 && !/^[\s\n]/.test(after);
+  const inserted = `${needSpaceBefore ? " " : ""}${snippet}${needSpaceAfter ? " " : ""}`;
+  ta.value = `${before}${inserted}${after}`;
+  const cursor = start + inserted.length;
+  ta.selectionStart = cursor;
+  ta.selectionEnd = cursor;
+}
+
+/**
+ * Enables direct `Ctrl/Cmd+V` screenshot pasting into a `<textarea>`.
+ * Leaves plain text paste untouched when no raster image is present in the clipboard.
+ */
+export function attachImagePasteHandler(
+  app: App,
+  ta: HTMLTextAreaElement,
+  getSourcePath: () => string,
+  onValueUpdated: (value: string) => void,
+): void {
+  let pasting = false;
+  ta.addEventListener("paste", (evt) => {
+    const dt = evt.clipboardData;
+    if (!dt) return;
+
+    const images: File[] = [];
+    if (dt.items) {
+      for (let i = 0; i < dt.items.length; i += 1) {
+        const item = dt.items[i];
+        if (item.kind === "file" && imageExtensionForMime(item.type)) {
+          const file = item.getAsFile();
+          if (file) images.push(file);
+        }
+      }
+    }
+    if (images.length === 0 && dt.files) {
+      for (let i = 0; i < dt.files.length; i += 1) {
+        const file = dt.files[i];
+        if (imageExtensionForMime(file.type)) images.push(file);
+      }
+    }
+
+    if (images.length === 0) return;
+
+    evt.preventDefault();
+    if (pasting) return;
+
+    // Validate all images before writing any file so invalid multi-image pastes leave no orphans
+    try {
+      for (const img of images) validatePastedImageBlob(img);
+    } catch (err) {
+      new Notice(`Could not paste image: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+
+    pasting = true;
+    const sourcePath = getSourcePath();
+    void (async () => {
+      const embeds: string[] = [];
+      let pasteErr: unknown = null;
+      try {
+        for (const img of images) {
+          const { embedMarkdown } = await savePastedImageToVault(app, img, sourcePath);
+          embeds.push(embedMarkdown);
+        }
+      } catch (err) {
+        pasteErr = err;
+      } finally {
+        pasting = false;
+      }
+
+      if (ta.isConnected && embeds.length > 0) {
+        insertAtTextareaCursor(ta, embeds.join("\n"));
+        onValueUpdated(ta.value);
+        ta.focus();
+      }
+
+      if (pasteErr) {
+        new Notice(
+          `Could not paste image: ${pasteErr instanceof Error ? pasteErr.message : String(pasteErr)}`,
+        );
+      } else if (ta.isConnected && embeds.length > 0) {
+        new Notice(
+          embeds.length === 1
+            ? "Saved pasted image to vault."
+            : `Saved ${embeds.length} pasted images to vault.`,
+        );
+      }
+    })();
+  });
+}
 
 /**
  * Resolves the card notes folder for a board without stripping leading `/` before

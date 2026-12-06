@@ -25,6 +25,13 @@ export class TFolder {
 
 export class Component {}
 
+export class Notice {
+  message: string;
+  constructor(message: string) {
+    this.message = message;
+  }
+}
+
 export const MarkdownRenderer = {
   render: async () => undefined,
 };
