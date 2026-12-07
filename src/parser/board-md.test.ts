@@ -26,7 +26,7 @@ import {
 } from "./board-md";
 
 const VAULT_DIR =
-  process.env.OBSIDIAN_VAULT_DIR || "/Users/meinardga/Documents/Obsidian/Meinard";
+  process.env.OBSIDIAN_VAULT_DIR || "/Users/meinardga/Library/Mobile Documents/iCloud~md~obsidian/Documents/Meinard";
 
 const SAMPLE_BOARD = `---
 

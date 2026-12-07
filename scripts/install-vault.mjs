@@ -1,7 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
-const DEFAULT_VAULT = "/Users/meinardga/Documents/Obsidian/Meinard";
+const DEFAULT_VAULT = "/Users/meinardga/Library/Mobile Documents/iCloud~md~obsidian/Documents/Meinard";
 const vaultDir = process.env.OBSIDIAN_VAULT_DIR || DEFAULT_VAULT;
 const target = join(vaultDir, ".obsidian", "plugins", "vaultboard");
 

@@ -10,7 +10,7 @@ A local, plain-Markdown Obsidian Kanban plugin (`vaultboard`) that gives Jira/Ti
 
 - **Plugin name / ID:** `VaultBoard` / `vaultboard`
 - **Source folder:** `/Users/meinardga/Documents/Programing Files/vaultboard`
-- **Obsidian install folder:** `/Users/meinardga/Documents/Obsidian/Meinard/.obsidian/plugins/vaultboard/` (`main.js`, `manifest.json`, `styles.css`)
+- **Obsidian install folder:** `/Users/meinardga/Library/Mobile Documents/iCloud~md~obsidian/Documents/Meinard/.obsidian/plugins/vaultboard/` (`main.js`, `manifest.json`, `styles.css`)
 - **Build command:** `npm run build` (bundle with `esbuild`), `npm run build:vault` (copies built files to the vault plugin folder). Standard package manager: `npm` (`package-lock.json`).
 - **Git:** Managed by Meinard (no `git init`, branches, commits, or pushes by assistants).
 

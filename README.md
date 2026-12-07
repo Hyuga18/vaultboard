@@ -1,4 +1,4 @@
-# VaultBoard (`v0.2.1`)
+# VaultBoard (`v0.2.2`)
 
 Plain-Markdown Obsidian Kanban plugin with bold ticket ID pills, collapsible columns, soft WIP limits, wide 2-column card detail modals, editable checklists, tag chip autocomplete, screenshot pasting (`Ctrl/⌘+V`), and dated comment threads with native `![[image.png]]` embed rendering.
 
@@ -29,4 +29,4 @@ npm test
 npm run build:vault
 ```
 
-`build:vault` copies `dist/{main.js,manifest.json,styles.css}` into `$OBSIDIAN_VAULT_DIR/.obsidian/plugins/vaultboard/` (defaults to `/Users/meinardga/Documents/Obsidian/Meinard`).
+`build:vault` copies `dist/{main.js,manifest.json,styles.css}` into `$OBSIDIAN_VAULT_DIR/.obsidian/plugins/vaultboard/` (defaults to `/Users/meinardga/Library/Mobile Documents/iCloud~md~obsidian/Documents/Meinard`).
